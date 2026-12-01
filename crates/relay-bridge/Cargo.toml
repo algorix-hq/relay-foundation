@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "API-format encoding, decoding, and stream normalization for Chat Completions, Responses, and Messages."
 
 [dependencies]

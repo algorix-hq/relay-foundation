@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "Adapter-driven generation, streaming, and model discovery over an injected transport."
 
 [features]
