@@ -3,18 +3,27 @@ use std::collections::{BTreeMap, VecDeque};
 use relay_protocol::*;
 use serde_json::{Value, json};
 
-use super::{response::*, *};
+use super::{
+    reasoning::{
+        DetailValue, ReasoningDetail, WireReasoning, append_details, as_decode_error, write_details,
+    },
+    response::*,
+    *,
+};
 use crate::Frame;
+
+const REASONING_DETAILS_PATH: &str = "/choices/0/delta/reasoning_details";
 
 pub(super) struct Decoder {
     context: DecodeContext,
-    reasoning_field: ReasoningField,
+    reasoning_config: ReasoningConfig,
     response_id: Option<String>,
     model: Option<String>,
     done: bool,
     next_index: u32,
     text: Option<u32>,
     reasoning: Option<u32>,
+    reasoning_details: DecodedDetails,
     refusal: Option<u32>,
     tools: BTreeMap<u32, DecodedTool>,
     open: Vec<u32>,
@@ -29,23 +38,190 @@ struct DecodedTool {
     unknown: bool,
 }
 
+#[derive(Default)]
+struct DecodedDetails {
+    indexed: Option<bool>,
+    entries: BTreeMap<DetailKey, DecodedDetail>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DetailKind {
+    Text,
+    Summary,
+    Encrypted,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DetailKey {
+    Index(usize),
+    Unindexed(DetailKind, usize),
+}
+
+struct DecodedDetail {
+    index: u32,
+    kind: DetailKind,
+    opaque: Option<String>,
+}
+
 impl Decoder {
-    pub(super) fn new(context: DecodeContext, reasoning_field: ReasoningField) -> Self {
+    pub(super) fn new(context: DecodeContext, reasoning_config: ReasoningConfig) -> Self {
         Self {
             context,
-            reasoning_field,
+            reasoning_config,
             response_id: None,
             model: None,
             done: false,
             next_index: 0,
             text: None,
             reasoning: None,
+            reasoning_details: DecodedDetails::default(),
             refusal: None,
             tools: BTreeMap::new(),
             open: Vec::new(),
             reason: None,
             usage: None,
         }
+    }
+
+    fn reasoning(&mut self, delta: &Value, out: &mut Vec<StreamEvent>) -> Result<(), BridgeError> {
+        match self
+            .reasoning_config
+            .decode(delta, "/choices/0/delta", true)
+            .map_err(as_decode_error)?
+        {
+            WireReasoning::Plain(None) => {}
+            WireReasoning::Plain(Some(text)) => {
+                if !self.reasoning_details.entries.is_empty() {
+                    return Err(decode_error(
+                        REASONING_DETAILS_PATH,
+                        "plain reasoning requires matching details in the same delta",
+                    ));
+                }
+                let index = match self.reasoning {
+                    Some(index) => index,
+                    None => {
+                        let index = self.start_item(StreamItem::Reasoning, out)?;
+                        self.reasoning = Some(index);
+                        index
+                    }
+                };
+                out.push(StreamEvent::Delta {
+                    index,
+                    delta: StreamDelta::ReasoningText { text: text.into() },
+                });
+            }
+            WireReasoning::Details(details) => {
+                if self.reasoning.is_some() {
+                    return Err(decode_error(
+                        REASONING_DETAILS_PATH,
+                        "structured details follow a plain-only reasoning delta",
+                    ));
+                }
+                self.reasoning_details(details, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reasoning_details(
+        &mut self,
+        details: Vec<ReasoningDetail<'_>>,
+        out: &mut Vec<StreamEvent>,
+    ) -> Result<(), BridgeError> {
+        let mut unindexed_positions = BTreeMap::new();
+        for (position, detail) in details.into_iter().enumerate() {
+            let path = format!("{REASONING_DETAILS_PATH}/{position}");
+            let (kind, delta, opaque) = match detail.value {
+                DetailValue::Text { text, signature } => (
+                    DetailKind::Text,
+                    text.map(|text| StreamDelta::ReasoningText { text: text.into() }),
+                    signature,
+                ),
+                DetailValue::Summary(summary) => (
+                    DetailKind::Summary,
+                    Some(StreamDelta::ReasoningSummary {
+                        summary_index: 0,
+                        text: summary.into(),
+                    }),
+                    None,
+                ),
+                DetailValue::Encrypted(data) => (DetailKind::Encrypted, None, Some(data)),
+            };
+            let indexed = detail.index.is_some();
+            if *self.reasoning_details.indexed.get_or_insert(indexed) != indexed {
+                return Err(decode_error(
+                    &path,
+                    "cannot mix indexed and unindexed reasoning details",
+                ));
+            }
+            let key = match detail.index {
+                Some(index) => DetailKey::Index(index),
+                None => {
+                    let position = unindexed_positions.entry(kind).or_insert(0);
+                    let key = DetailKey::Unindexed(kind, *position);
+                    *position += 1;
+                    key
+                }
+            };
+            if !self.reasoning_details.entries.contains_key(&key) {
+                if indexed
+                    && self
+                        .reasoning_details
+                        .entries
+                        .last_key_value()
+                        .is_some_and(|(last, _)| *last > key)
+                {
+                    return Err(decode_error(
+                        &path,
+                        "new reasoning detail indices must arrive in order",
+                    ));
+                }
+                if kind == DetailKind::Text && delta.is_none() {
+                    return Err(decode_error(&path, "signature update requires prior text"));
+                }
+                let index = self.start_item(StreamItem::Reasoning, out)?;
+                self.reasoning_details.entries.insert(
+                    key,
+                    DecodedDetail {
+                        index,
+                        kind,
+                        opaque: None,
+                    },
+                );
+            }
+            let entry = self
+                .reasoning_details
+                .entries
+                .get_mut(&key)
+                .ok_or_else(|| decode_error(&path, "reasoning detail state missing"))?;
+            if entry.kind != kind {
+                return Err(decode_error(&path, "reasoning detail type changed"));
+            }
+            if let Some(opaque) = opaque
+                && entry
+                    .opaque
+                    .as_deref()
+                    .is_some_and(|previous| previous != opaque)
+            {
+                return Err(decode_error(&path, "reasoning opaque value changed"));
+            }
+            if let Some(delta) = delta {
+                out.push(StreamEvent::Delta {
+                    index: entry.index,
+                    delta,
+                });
+            }
+            if let Some(opaque) = opaque.filter(|_| entry.opaque.is_none()) {
+                entry.opaque = Some(opaque.into());
+                out.push(StreamEvent::Delta {
+                    index: entry.index,
+                    delta: StreamDelta::ReasoningOpaque {
+                        value: opaque.into(),
+                    },
+                });
+            }
+        }
+        Ok(())
     }
 
     fn start_item(
@@ -217,20 +393,7 @@ impl StreamDecoder for Decoder {
         {
             self.reason = Some(stop_reason(&reason));
         }
-        if let Some(text) = decode_reasoning(delta, "/choices/0/delta", self.reasoning_field)? {
-            let index = match self.reasoning {
-                Some(index) => index,
-                None => {
-                    let index = self.start_item(StreamItem::Reasoning, out)?;
-                    self.reasoning = Some(index);
-                    index
-                }
-            };
-            out.push(StreamEvent::Delta {
-                index,
-                delta: StreamDelta::ReasoningText { text },
-            });
-        }
+        self.reasoning(delta, out)?;
         if let Some(text) = read::<Option<String>>(&delta["content"], "/choices/0/delta/content")? {
             let index = match self.text {
                 Some(index) => index,
@@ -288,17 +451,24 @@ impl StreamDecoder for Decoder {
 
 pub(super) struct Encoder {
     options: ConversionOptions,
-    reasoning_field: ReasoningField,
+    reasoning_config: ReasoningConfig,
     header: Option<Value>,
     items: BTreeMap<u32, EncodedItem>,
     next_tool_index: u32,
+    next_detail_index: usize,
     stopped: bool,
     pending: VecDeque<PendingFrame>,
 }
 
-struct PendingFrame {
-    reasoning_index: Option<u32>,
-    frame: Frame,
+enum PendingFrame {
+    Wire {
+        reasoning_index: Option<u32>,
+        frame: Frame,
+    },
+    Details {
+        index: u32,
+        header: Value,
+    },
 }
 
 struct EncodedItem {
@@ -309,17 +479,26 @@ enum EncodedKind {
     Text,
     Tool(u32),
     Reasoning { has_text: bool, has_opaque: bool },
+    ReasoningDetails(BufferedReasoning),
     Omitted(LossScope),
 }
 
+#[derive(Default)]
+struct BufferedReasoning {
+    text: Option<String>,
+    summaries: BTreeMap<u32, String>,
+    opaque: Option<String>,
+}
+
 impl Encoder {
-    pub(super) fn new(options: ConversionOptions, reasoning_field: ReasoningField) -> Self {
+    pub(super) fn new(options: ConversionOptions, reasoning_config: ReasoningConfig) -> Self {
         Self {
             options,
-            reasoning_field,
+            reasoning_config,
             header: None,
             items: BTreeMap::new(),
             next_tool_index: 0,
+            next_detail_index: 0,
             stopped: false,
             pending: VecDeque::new(),
         }
@@ -347,12 +526,12 @@ impl Encoder {
     }
 
     fn delta(&self, delta: Value, out: &mut Vec<Frame>) -> Result<(), BridgeError> {
-        self.chunk(
-            json!([{"index":0,"delta":delta,"finish_reason":null}]),
-            None,
-            out,
-        )
+        self.chunk(delta_choices(delta), None, out)
     }
+}
+
+fn delta_choices(delta: Value) -> Value {
+    json!([{"index":0,"delta":delta,"finish_reason":null}])
 }
 
 impl Encoder {
@@ -424,7 +603,10 @@ impl Encoder {
                             self.delta(json!({"tool_calls":[call]}), out)?;
                         }
                         if provider_id.is_some()
-                            && matches!(item.kind, EncodedKind::Reasoning { .. })
+                            && matches!(
+                                item.kind,
+                                EncodedKind::Reasoning { .. } | EncodedKind::ReasoningDetails(_)
+                            )
                         {
                             if item.ended {
                                 return Err(invalid(&path, "metadata requires an open item"));
@@ -443,9 +625,10 @@ impl Encoder {
                 item,
                 ..
             } => {
-                if self.header.is_none() {
-                    return Err(invalid("", "Start required before stream content"));
-                }
+                let header = self
+                    .header
+                    .as_ref()
+                    .ok_or_else(|| invalid("", "Start required before stream content"))?;
                 let path = format!("/items/{index}");
                 if self.items.contains_key(index) {
                     return Err(invalid(&path, "duplicate item index"));
@@ -473,12 +656,22 @@ impl Encoder {
                         self.delta(json!({"tool_calls":[call]}), out)?;
                         EncodedKind::Tool(wire_index)
                     }
+                    StreamItem::Reasoning
+                        if self.reasoning_config.details && provider_id.is_none() =>
+                    {
+                        self.pending.push_back(PendingFrame::Details {
+                            index: *index,
+                            header: header.clone(),
+                        });
+                        EncodedKind::ReasoningDetails(BufferedReasoning::default())
+                    }
                     StreamItem::Reasoning => {
                         let multiple = self
                             .items
                             .values()
                             .any(|item| matches!(item.kind, EncodedKind::Reasoning { .. }));
-                        if let Some(field) = self.reasoning_field.name()
+                        if !self.reasoning_config.details
+                            && let Some(field) = self.reasoning_config.field.name()
                             && provider_id.is_none()
                             && !multiple
                         {
@@ -520,10 +713,51 @@ impl Encoder {
                     ) => {
                         *has_text = true;
                         let field = self
-                            .reasoning_field
+                            .reasoning_config
+                            .field
                             .name()
                             .ok_or_else(|| invalid(&path, "reasoning field is disabled"))?;
                         Some(json!({field:text}))
+                    }
+                    (
+                        EncodedKind::ReasoningDetails(detail),
+                        StreamDelta::ReasoningText { text },
+                    ) => {
+                        detail.text.get_or_insert_default().push_str(text);
+                        None
+                    }
+                    (
+                        EncodedKind::ReasoningDetails(detail),
+                        StreamDelta::ReasoningSummary {
+                            summary_index,
+                            text,
+                        },
+                    ) => {
+                        detail
+                            .summaries
+                            .entry(*summary_index)
+                            .or_default()
+                            .push_str(text);
+                        None
+                    }
+                    (
+                        EncodedKind::ReasoningDetails(detail),
+                        StreamDelta::ReasoningOpaque { value },
+                    ) => {
+                        if detail
+                            .opaque
+                            .as_ref()
+                            .is_some_and(|previous| previous != value)
+                        {
+                            return Err(invalid(
+                                &format!("{path}/opaque"),
+                                "reasoning opaque value changed",
+                            ));
+                        }
+                        if detail.opaque.is_none() {
+                            detail.opaque = Some(value.clone());
+                        }
+                        None
                     }
                     (
                         EncodedKind::Reasoning { has_opaque, .. },
@@ -569,7 +803,26 @@ impl Encoder {
                     .get_mut(index)
                     .filter(|item| !item.ended)
                     .ok_or_else(|| invalid(&path, "ItemEnd requires an open item"))?;
-                match item.kind {
+                match &item.kind {
+                    EncodedKind::ReasoningDetails(detail) => {
+                        if detail.text.is_none()
+                            && detail.opaque.is_none()
+                            && detail.summaries.is_empty()
+                        {
+                            omit(&self.options, losses, LossScope::Reasoning, &path)?;
+                            item.kind = EncodedKind::Omitted(LossScope::Reasoning);
+                        } else if detail
+                            .summaries
+                            .keys()
+                            .zip(0..)
+                            .any(|(actual, expected)| *actual != expected)
+                        {
+                            return Err(invalid(
+                                &path,
+                                "reasoning summary indices must be contiguous from zero",
+                            ));
+                        }
+                    }
                     EncodedKind::Reasoning {
                         has_text: false, ..
                     } => {
@@ -635,13 +888,52 @@ impl StreamEncoder for Encoder {
             _ => None,
         };
         self.pending
-            .extend(frames.into_iter().map(|frame| PendingFrame {
+            .extend(frames.into_iter().map(|frame| PendingFrame::Wire {
                 reasoning_index,
                 frame,
             }));
-        while let Some(pending) = self.pending.front() {
-            if let Some(index) = pending.reasoning_index {
-                let item = self.items.get(&index).ok_or_else(|| {
+        while let Some(pending) = self.pending.front_mut() {
+            if let PendingFrame::Details { index, header } = pending {
+                let item = self.items.get_mut(index).ok_or_else(|| {
+                    invalid(&format!("/items/{index}"), "reasoning state missing")
+                })?;
+                if let EncodedKind::ReasoningDetails(detail) = &mut item.kind {
+                    if !item.ended {
+                        break;
+                    }
+                    let detail = std::mem::take(detail);
+                    let mut details = Vec::new();
+                    append_details(
+                        &mut details,
+                        detail.text.as_deref(),
+                        detail.summaries.values(),
+                        detail.opaque.as_deref(),
+                    );
+                    let count = details.len();
+                    let mut delta = json!({});
+                    write_details(
+                        &mut delta,
+                        self.reasoning_config.field,
+                        details,
+                        self.next_detail_index,
+                    );
+                    self.next_detail_index += count;
+                    let mut chunk = std::mem::take(header);
+                    chunk["choices"] = delta_choices(delta);
+                    out.push(Frame {
+                        event: None,
+                        data: chunk.to_string(),
+                    });
+                }
+                self.pending.pop_front();
+                continue;
+            }
+            if let PendingFrame::Wire {
+                reasoning_index: Some(index),
+                ..
+            } = pending
+            {
+                let item = self.items.get(index).ok_or_else(|| {
                     invalid(&format!("/items/{index}"), "reasoning state missing")
                 })?;
                 if let EncodedKind::Reasoning { has_text, .. } = item.kind
@@ -655,8 +947,8 @@ impl StreamEncoder for Encoder {
                     continue;
                 }
             }
-            if let Some(pending) = self.pending.pop_front() {
-                out.push(pending.frame);
+            if let Some(PendingFrame::Wire { frame, .. }) = self.pending.pop_front() {
+                out.push(frame);
             }
         }
         result

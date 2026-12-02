@@ -559,7 +559,7 @@ let response_losses = encoded.losses;
 let legacy_server = ChatCompletionsBridge::with_max_tokens_field(MaxTokensField::MaxTokens);
 ```
 
-## Chat Completions reasoning text
+## Chat Completions reasoning
 
 ```rust
 use relay_bridge::{Bridge, ChatCompletionsBridge, ConversionOptions, ReasoningField};
@@ -583,9 +583,23 @@ assert_eq!(encoded.body["messages"][0]["reasoning_content"], "6 times 7 is 42.")
 
 `ReasoningField::Disabled` is the default. Select `ReasoningContent` for `reasoning_content` or `Reasoning` for `reasoning`. The instance builder also works on `ChatCompletionsBridge::new()`. The selection applies in both directions to request/history, responses, and stream deltas, mapping the selected string field to protocol reasoning text.
 
-Only reasoning text is representable: summaries, opaque values, provider identity, and merging multiple reasoning item boundaries into one string are not supported. Encoding unrepresentable reasoning fails unless the consumer explicitly allows `LossScope::Reasoning` and handles the reported losses. With that permission, an item whose only unrepresentable part is its opaque value keeps its text and loses the opaque value alone, reported at `<item path>/opaque`; every other case omits the whole item.
+With plain reasoning alone, only one text item is representable. Encoding unrepresentable reasoning fails unless the consumer explicitly allows `LossScope::Reasoning` and handles the reported losses. With that permission, an item whose only unrepresentable part is its opaque value keeps its text and loses the opaque value alone, reported at `<item path>/opaque`; every other case omits the whole item.
 
-**Breaking behavior:** known reasoning fields carrying data are now rejected when disabled or unselected, rather than silently discarded during decoding. Select the field each endpoint actually uses; there is no autodetection, model lookup, or provider configuration. `reasoning_effort` is independent of this option. There is no `<think>` extraction or `reasoning_details` support.
+Enable structured reasoning on endpoints that support it:
+
+```rust
+let bridge = ChatCompletionsBridge::new()
+    .with_reasoning_field(ReasoningField::Reasoning)
+    .with_reasoning_details(true);
+```
+
+`with_reasoning_details(true)` is independent of the plain field and defaults to off. It carries ordered `reasoning.text` (with optional `signature`), `reasoning.summary`, and `reasoning.encrypted` entries in history, responses, and stream deltas. A nonempty array is authoritative. If the selected plain field is also present, it must exactly match the displayed reasoning for that message or delta: concatenate `text` values when any entry supplies one, otherwise concatenate `summary` values. Relay uses the same rule when emitting the alias and omits it when neither is present. A stream can use plain reasoning by itself but cannot switch between plain-only and structured reasoning. Unselected fields and malformed or unknown details are rejected. `null` and `[]` mean there are no details.
+
+Relay preserves text, summaries, and opaque values without a reasoning loss allowance. A compound item is normalized to its summaries followed by signed or unsigned text, or by encrypted data if there is no text. Output uses `format: "unknown"` and fresh zero-based detail indices. Input format strings are validated and discarded; a wire `id` is rejected, and protocol `provider_id` requires explicit whole-item loss. This is semantic preservation, so replay with a gateway that requires original format or IDs is not guaranteed.
+
+The stream decoder delivers detail text and summary fragments as they arrive and delivers each complete signature or encrypted value once; a changed value is an error. New explicit indices must arrive in order. Unindexed streams correlate by detail type and ordinal within that type in each delta. Do not mix indexed and unindexed entries. The encoder buffers each reasoning item through `ItemEnd` so it can emit complete details in item order, including any late signature.
+
+Select the wire contract each endpoint actually uses. `reasoning_effort` is independent of the representation, and there is no autodetection or `<think>` extraction.
 
 The consumer decides whether to include reasoning in replay/history; enabling the field does not add history automatically. Configure the client bridge and the adapter's provider bridge separately when their wire fields differ.
 
@@ -764,7 +778,7 @@ let self_hosted = OpenAiCompatibleAdapter::new("https://llm.example.com/v1/chat/
     .without_tool_choice();
 ```
 
-`OpenAiCompatibleAdapter::reasoning_field` selects the Chat Completions reasoning text field the server uses; the default `ReasoningField::Disabled` rejects responses that carry one.
+`OpenAiCompatibleAdapter::reasoning_field` selects the Chat Completions reasoning text field the server uses; the default `ReasoningField::Disabled` rejects responses that carry one. Add `.reasoning_details(true)` if the server supports structured reasoning; the two builders can be called in either order.
 
 ## Consumer HTTP transport
 

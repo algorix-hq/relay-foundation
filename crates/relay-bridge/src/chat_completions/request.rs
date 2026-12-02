@@ -4,7 +4,10 @@ use serde_json::{Map, Value, json};
 use super::*;
 use crate::service_tier::OPENAI;
 
-pub(super) fn decode(body: &[u8], reasoning_field: ReasoningField) -> Result<Request, BridgeError> {
+pub(super) fn decode(
+    body: &[u8],
+    reasoning_config: ReasoningConfig,
+) -> Result<Request, BridgeError> {
     let value = serde_json::from_slice(body).map_err(|e| invalid("", e.to_string()))?;
     let mut fields = object(value, "")?;
     let model = required(&mut fields, "model", "")?;
@@ -12,7 +15,7 @@ pub(super) fn decode(body: &[u8], reasoning_field: ReasoningField) -> Result<Req
     let messages = messages
         .into_iter()
         .enumerate()
-        .map(|(i, m)| decode_message(m, &format!("/messages/{i}"), reasoning_field))
+        .map(|(i, m)| decode_message(m, &format!("/messages/{i}"), reasoning_config))
         .collect::<Result<_, _>>()?;
     let stream = optional(&mut fields, "stream", "")?.unwrap_or(false);
     let stream_usage = if let Some(value) = fields.remove("stream_options").filter(|v| !v.is_null())
@@ -279,30 +282,15 @@ fn decode_text(value: Value, path: &str) -> Result<Vec<TextPart>, BridgeError> {
 fn decode_message(
     value: Value,
     path: &str,
-    reasoning_field: ReasoningField,
+    reasoning_config: ReasoningConfig,
 ) -> Result<Message, BridgeError> {
     let message_id = path;
     let reasoning = if value["role"] == "assistant" {
-        decode_reasoning(&value, path, reasoning_field).map_err(|error| match error {
-            BridgeError::Decode(error) => {
-                let field_name = error.path.rsplit('/').next().unwrap_or_default();
-                let structurally_valid = value.get(field_name).is_some_and(|value| {
-                    if field_name == "reasoning_details" {
-                        value.is_array()
-                    } else {
-                        value.is_string()
-                    }
-                });
-                if structurally_valid {
-                    unrepresentable(&error.path, error.message)
-                } else {
-                    invalid(&error.path, error.message)
-                }
-            }
-            error => error,
-        })?
+        reasoning_config
+            .decode(&value, path, false)?
+            .into_content(path)
     } else {
-        None
+        Vec::new()
     };
     let mut value = object(value, path)?;
     let role: String = required(&mut value, "role", path)?;
@@ -361,16 +349,7 @@ fn decode_message(
             }
         }
         "assistant" => {
-            let mut parts = Vec::new();
-            if let Some(text) = reasoning {
-                parts.push(AssistantContent::Reasoning {
-                    id: format!("{path}:0"),
-                    provider_id: None,
-                    text: Some(text),
-                    summary: Vec::new(),
-                    opaque: None,
-                });
-            }
+            let mut parts = reasoning;
             let text_offset = parts.len();
             parts.extend(
                 content
@@ -518,7 +497,7 @@ pub(super) fn encode(
     request: &Request,
     options: &ConversionOptions,
     max_field: MaxTokensField,
-    reasoning_field: ReasoningField,
+    reasoning_config: ReasoningConfig,
 ) -> Result<Encoded, BridgeError> {
     let mut losses = Vec::new();
     let mut messages = Vec::new();
@@ -529,7 +508,7 @@ pub(super) fn encode(
             options,
             &mut losses,
             &mut messages,
-            reasoning_field,
+            reasoning_config,
         )?;
     }
     let mut body = Map::from_iter([
@@ -743,17 +722,14 @@ fn encode_message(
     options: &ConversionOptions,
     losses: &mut Vec<ConversionLoss>,
     out: &mut Vec<Value>,
-    reasoning_field: ReasoningField,
+    reasoning_config: ReasoningConfig,
 ) -> Result<(), BridgeError> {
     let content_path = format!("{path}/content");
     match message {
         Message::System { content } | Message::Developer { content } => out.push(json!({"role":if matches!(message, Message::System { .. }) { "system" } else { "developer" },"content":text_parts(content, &content_path, options, losses)?})),
         Message::Assistant { content } => {
-            let content = super::response::encode_content(content, &content_path, options, losses, reasoning_field)?;
-            let mut message = json!({"role":"assistant","content":content.text});
-            if let Some((name, text)) = content.reasoning { message[name] = json!(text); }
-            if !content.calls.is_empty() { message["tool_calls"] = json!(content.calls); }
-            out.push(message);
+            let content = super::response::encode_content(content, &content_path, options, losses, reasoning_config)?;
+            out.push(content.into_message(reasoning_config.field));
         }
         Message::User { content } => {
             let mut parts = Vec::new();

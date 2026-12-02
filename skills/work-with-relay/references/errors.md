@@ -154,14 +154,14 @@ These come from the built-in bridges' `encode_request`. "Loss" means the field i
 | Field | Result |
 |---|---|
 | `reasoning.budget_tokens`, `reasoning.summary`, `reasoning.thinking` | Error (only `effort` is carried) |
-| Assistant reasoning content | One text-only item is carried when `ReasoningField::ReasoningContent` or `ReasoningField::Reasoning` is selected; otherwise Loss `Reasoning` |
-| Reasoning summaries, provider identity, opaque-only items, or multiple reasoning item boundaries | Not representable in the selected string field; Loss `Reasoning` for the whole item, never silently merged |
-| Opaque value on a reasoning item that is otherwise representable (text, no summary or provider identity) | Loss `Reasoning` at `<item path>/opaque`; the text is carried |
+| Assistant reasoning content with `reasoning_details` enabled | Carries ordered text, summaries, and opaque values without a loss allowance; empty items and items with `provider_id` require whole-item Loss `Reasoning` |
+| Assistant reasoning content with plain reasoning only | Carries one text item when `ReasoningField::ReasoningContent` or `ReasoningField::Reasoning` is selected; unsupported items require whole-item Loss `Reasoning` |
+| Opaque value on a reasoning item otherwise representable by the plain field | Loss `Reasoning` at `<item path>/opaque`; the text is carried |
 | `cache_control` anywhere | Loss `CacheControl` |
 | `DocumentPart.title`, URL documents | Error |
 | `ToolResult { is_error: Some(true) }`, non-text tool results | Error |
 | `JsonSchema` without `name` | Error |
 
-**Breaking decoding behavior:** Chat Completions now rejects data in known reasoning fields when `ReasoningField::Disabled` (the default), or when the field is not the selected one, instead of silently discarding it. This applies to request/history, responses, and stream deltas. The selected field accepts string reasoning text only; `reasoning_details` is not supported. Decoding has no `ConversionOptions` escape hatch. Configure `.with_reasoning_field(...)` explicitly on the relevant bridge; `reasoning_effort` does not select a field. See `composition.md` for configuration.
+Chat Completions rejects unselected plain reasoning fields and nonempty `reasoning_details` unless explicitly enabled. `null` and empty details arrays are absent. With details enabled, decoding rejects malformed or unknown entries (including unknown keys), any wire `id`, and a plain alias that does not exactly match the concatenated `text` values in that message or delta, or the concatenated `summary` values when no `text` value is present. With neither, only an absent or empty alias is accepted. If present, `format` must be a string and `index` a nonnegative integer. A stream also rejects changed opaque values and cannot mix plain-only and structured reasoning deltas. Decoding has no `ConversionOptions` escape hatch. `reasoning_effort` does not select a representation. See `composition.md` for configuration, normalization, and stream correlation.
 
 For a field marked Error, the gateway's options are to reject the request with the `ConversionError` (the default and usually right), or to change product behavior deliberately, for example routing that request to a provider whose format can express it. Do not delete the field from the client JSON to get past the error; that hides a decision from the client.

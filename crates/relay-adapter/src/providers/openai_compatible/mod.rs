@@ -23,6 +23,7 @@ use crate::{
 /// rounded up to whole seconds.
 pub struct OpenAiCompatibleAdapter {
     inner: BaseAdapter,
+    bridge: Arc<ChatCompletionsBridge>,
     models_url: Option<String>,
     without_tool_choice: bool,
 }
@@ -44,7 +45,8 @@ impl OpenAiCompatibleAdapter {
         classify: Classify,
     ) -> Self {
         Self {
-            inner: BaseAdapter::new(bridge, url, classify),
+            inner: BaseAdapter::new(bridge.clone(), url, classify),
+            bridge,
             models_url: None,
             without_tool_choice: false,
         }
@@ -63,11 +65,24 @@ impl OpenAiCompatibleAdapter {
     }
 
     pub fn reasoning_field(mut self, reasoning_field: ReasoningField) -> Self {
-        self.inner.conversion.set_bridge(Arc::new(
-            ChatCompletionsBridge::with_max_tokens_field(MaxTokensField::MaxTokens)
+        self.set_bridge(
+            self.bridge
+                .as_ref()
+                .clone()
                 .with_reasoning_field(reasoning_field),
-        ));
+        );
         self
+    }
+
+    /// Enables structured Chat Completions reasoning details on this endpoint.
+    pub fn reasoning_details(mut self, enabled: bool) -> Self {
+        self.set_bridge(self.bridge.as_ref().clone().with_reasoning_details(enabled));
+        self
+    }
+
+    fn set_bridge(&mut self, bridge: ChatCompletionsBridge) {
+        self.bridge = Arc::new(bridge);
+        self.inner.conversion.set_bridge(self.bridge.clone());
     }
 
     /// Declares a server restriction, not a model capability. A request with any

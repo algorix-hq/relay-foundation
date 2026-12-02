@@ -11,7 +11,7 @@ Relay converts LLM API traffic, classifies provider failures, and offers a clien
 |---|---|
 | `relay-protocol` | Provider-neutral data: `Request`, `Response`, `StreamEvent`, `relay_protocol::Error` |
 | `relay-bridge` | One API format each: decode/encode requests, responses, and streams. Built-ins: `ChatCompletionsBridge`, `ResponsesBridge`, `MessagesBridge` |
-| `relay-adapter` | One provider endpoint each: URL, auth headers, provider error classification, framing. Built-ins under `providers`: `openai::OpenAiAdapter` (Responses), `anthropic::AnthropicAdapter` (Messages), `openai_compatible::OpenAiCompatibleAdapter` (Chat Completions with `max_tokens` and a selectable `reasoning_field`), `ollama_cloud::OllamaCloudAdapter` (Chat Completions, wraps `OpenAiCompatibleAdapter`), all built on `BaseAdapter`. Built-in adapters fix their bridge; pass a different bridge to `BaseAdapter::new` in a custom adapter |
+| `relay-adapter` | One provider endpoint each: URL, auth headers, provider error classification, framing. Built-ins under `providers`: `openai::OpenAiAdapter` (Responses), `anthropic::AnthropicAdapter` (Messages), `openai_compatible::OpenAiCompatibleAdapter` (Chat Completions with `max_tokens`, a selectable `reasoning_field`, and opt-in `reasoning_details`), `ollama_cloud::OllamaCloudAdapter` (Chat Completions, wraps `OpenAiCompatibleAdapter`), all built on `BaseAdapter`. Built-in adapters fix their bridge; pass a different bridge to `BaseAdapter::new` in a custom adapter |
 | `relay-client` | `Client::generate`, `stream`, and `list_models` over a consumer-injected `Transport`; optional `ReqwestTransport` with feature `reqwest` |
 | `relay-catalog` | Catalog data types only: `Lab`, `Provider`, `Auth`, `Model`, `ProviderModel`, `ProviderModelAlias`, `Spec`, `Pricing`, and `validate`. No data, no fetching |
 
@@ -50,7 +50,7 @@ Read only what the task needs. The references give exact type names, method sign
 | Build or read `Request`, `Response`, `StreamEvent` values | `references/protocol.md` |
 | Generate, stream, or list models with an injected transport or `ReqwestTransport` | `references/client.md` |
 | Wire a client bridge to an adapter, non-streaming or streaming, plus HTTP glue | `references/composition.md` |
-| Select Chat Completions `reasoning_content` or `reasoning` for history, responses, and streams | `references/composition.md`, `references/errors.md` |
+| Configure Chat Completions plain reasoning fields or `reasoning_details` for history, responses, and streams | `references/composition.md`, `references/errors.md` |
 | Map errors to client responses, allow or report losses, know what a format cannot express | `references/errors.md` |
 | Support a provider that is not built in | `references/custom-adapter.md` |
 

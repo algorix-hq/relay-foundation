@@ -9,7 +9,8 @@
 //! service tier and fingerprint metadata have no stream-event counterpart.
 //! Top-level response fields without protocol counterparts, including service_tier,
 //! system_fingerprint, and future fields, are ignored rather than retained.
-//! New fields inside recognized response items are also ignored.
+//! New fields inside recognized response items are also ignored, except within
+//! opt-in `reasoning_details` entries.
 //! Item IDs are not supplied by this format; tool-call IDs are correlation IDs.
 //! Historical assistant items use the message's JSON path as a deterministic ID
 //! namespace because request history has no response envelope.
@@ -21,17 +22,15 @@
 //! Legacy calls without a tool-call ID are preserved as unknown output; ingress
 //! rejects them rather than inventing IDs. Inline documents require a media-typed
 //! base64 data URL because the neutral source must retain its media type.
-//! A reasoning item whose only unrepresentable part is its opaque value keeps its
-//! text when Reasoning loss is allowed and loses the opaque value alone, reported
-//! at `<item path>/opaque`; the stream encoder reports it at `ItemEnd`. Every other
-//! unrepresentable reasoning item is omitted whole. A stream decides at `ItemStart`,
-//! so a reasoning item that starts while an earlier one is still open is omitted
-//! even if the earlier one later turns out to carry no text.
+//! Without `reasoning_details`, allowed reasoning loss drops only the opaque value
+//! if the rest of the item is representable, and drops the whole item otherwise.
 
+mod reasoning;
 mod request;
 mod response;
 mod stream;
 
+use reasoning::ReasoningConfig;
 use relay_protocol::{
     ConversionError, ConversionErrorKind, ConversionLoss, DecodeError, Request, Response,
 };
@@ -70,7 +69,7 @@ impl ReasoningField {
 #[derive(Clone, Debug, Default)]
 pub struct ChatCompletionsBridge {
     max_tokens_field: MaxTokensField,
-    reasoning_field: ReasoningField,
+    reasoning: ReasoningConfig,
 }
 
 impl ChatCompletionsBridge {
@@ -84,7 +83,14 @@ impl ChatCompletionsBridge {
         }
     }
     pub fn with_reasoning_field(mut self, reasoning_field: ReasoningField) -> Self {
-        self.reasoning_field = reasoning_field;
+        self.reasoning.field = reasoning_field;
+        self
+    }
+
+    /// Enables structured reasoning history, responses, and stream deltas,
+    /// independently of the plain reasoning display field. Disabled by default.
+    pub fn with_reasoning_details(mut self, enabled: bool) -> Self {
+        self.reasoning.details = enabled;
         self
     }
 }
@@ -94,26 +100,21 @@ impl Bridge for ChatCompletionsBridge {
         &ApiFormat::CHAT_COMPLETIONS
     }
     fn decode_request(&self, body: &[u8]) -> Result<Request, BridgeError> {
-        request::decode(body, self.reasoning_field)
+        request::decode(body, self.reasoning)
     }
     fn encode_request(
         &self,
         request: &Request,
         options: &ConversionOptions,
     ) -> Result<Encoded, BridgeError> {
-        request::encode(
-            request,
-            options,
-            self.max_tokens_field,
-            self.reasoning_field,
-        )
+        request::encode(request, options, self.max_tokens_field, self.reasoning)
     }
     fn decode_response(
         &self,
         body: &[u8],
         context: &DecodeContext,
     ) -> Result<Response, BridgeError> {
-        response::decode(body, context, self.reasoning_field)
+        response::decode(body, context, self.reasoning)
     }
     fn encode_response(
         &self,
@@ -121,56 +122,18 @@ impl Bridge for ChatCompletionsBridge {
         response: &Response,
         options: &ConversionOptions,
     ) -> Result<Encoded, BridgeError> {
-        response::encode(response, options, self.reasoning_field)
+        response::encode(response, options, self.reasoning)
     }
     fn stream_decoder(&self, context: &DecodeContext) -> Box<dyn StreamDecoder> {
-        Box::new(stream::Decoder::new(context.clone(), self.reasoning_field))
+        Box::new(stream::Decoder::new(context.clone(), self.reasoning))
     }
     fn stream_encoder(
         &self,
         _request: &Request,
         options: &ConversionOptions,
     ) -> Box<dyn StreamEncoder> {
-        Box::new(stream::Encoder::new(options.clone(), self.reasoning_field))
+        Box::new(stream::Encoder::new(options.clone(), self.reasoning))
     }
-}
-
-pub(super) fn decode_reasoning(
-    value: &Value,
-    path: &str,
-    field: ReasoningField,
-) -> Result<Option<String>, BridgeError> {
-    let value = value
-        .as_object()
-        .ok_or_else(|| decode_error(path, "expected message or delta object"))?;
-    let mut reasoning = None;
-    for name in ["reasoning_content", "reasoning", "reasoning_details"] {
-        let Some(value) = value.get(name).filter(|value| !value.is_null()) else {
-            continue;
-        };
-        let path = format!("{path}/{name}");
-        if name == "reasoning_details" {
-            let details = value
-                .as_array()
-                .ok_or_else(|| decode_error(&path, "expected reasoning details array"))?;
-            if details.is_empty() {
-                continue;
-            }
-        } else {
-            let text = value
-                .as_str()
-                .ok_or_else(|| decode_error(&path, "expected reasoning string"))?;
-            if field.name() == Some(name) {
-                reasoning = Some(text.to_owned());
-                continue;
-            }
-        }
-        return Err(decode_error(
-            &path,
-            "reasoning field is not enabled or has no protocol representation",
-        ));
-    }
-    Ok(reasoning)
 }
 
 fn invalid(path: &str, message: impl Into<String>) -> BridgeError {

@@ -1,11 +1,12 @@
 use std::{fs, path::PathBuf};
 
 use relay_bridge::{
-    Bridge, BridgeError, ConversionOptions, DecodeContext, Frame, LossScope, MessagesBridge,
+    Bridge, BridgeError, ChatCompletionsBridge, ConversionOptions, DecodeContext, Frame, LossScope,
+    MessagesBridge,
 };
 use relay_protocol::{
     AssistantContent, ConversionErrorKind, Delivery, Message, MetadataScope, Request, Response,
-    StopReason, StreamDelta, StreamEvent, StreamItem, Timestamp, Usage,
+    StopReason, StreamDelta, StreamEvent, StreamItem, TextPart, Timestamp, Usage, UserContent,
 };
 use serde_json::{Value, json};
 
@@ -500,6 +501,52 @@ fn replay_uses_call_ids_and_opaque_values_never_item_ids() {
         ])
     );
     assert!(encoded.losses.is_empty());
+}
+
+#[test]
+fn signed_messages_reasoning_replays_after_chat_completions_roundtrip() {
+    let messages = MessagesBridge::new();
+    let chat = ChatCompletionsBridge::new().with_reasoning_details(true);
+    let options = ConversionOptions::default();
+    let context = context();
+    let wire = json!({
+        "id":"msg_1","type":"message","role":"assistant","model":"consumer-model",
+        "content":[
+            {"type":"thinking","thinking":"Let me calculate.\n6 × 7 = 42.","signature":"offline+signature/=="},
+            {"type":"text","text":"42"}
+        ],
+        "stop_reason":"end_turn","stop_sequence":null,
+        "usage":{"input_tokens":3,"output_tokens":2}
+    });
+    let mut request = protocol_input(json!({}));
+    let original = messages
+        .decode_response(wire.to_string().as_bytes(), &context)
+        .expect("Messages response");
+    let chat_response = chat
+        .encode_response(&request, &original, &options)
+        .expect("encode signed reasoning as Chat Completions");
+    assert!(chat_response.losses.is_empty());
+    let detail = &chat_response.body["choices"][0]["message"]["reasoning_details"][0];
+    assert_eq!(detail["type"], "reasoning.text");
+    assert_eq!(detail["signature"], wire["content"][0]["signature"]);
+
+    let decoded = chat
+        .decode_response(chat_response.body.to_string().as_bytes(), &context)
+        .expect("decode signed Chat Completions reasoning");
+    request.messages.push(Message::Assistant {
+        content: decoded.content,
+    });
+    request.messages.push(Message::User {
+        content: vec![UserContent::Text(TextPart {
+            text: "Can you show another way?".into(),
+            cache_control: None,
+        })],
+    });
+    let replay = messages
+        .encode_request(&request, &options)
+        .expect("replay signed reasoning with Messages");
+    assert!(replay.losses.is_empty());
+    assert_eq!(replay.body["messages"][1]["content"], wire["content"]);
 }
 
 #[test]

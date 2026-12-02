@@ -1,7 +1,10 @@
 use relay_protocol::*;
 use serde_json::{Map, Value, json};
 
-use super::*;
+use super::{
+    reasoning::{DetailValue, append_details, as_decode_error, write_details},
+    *,
+};
 
 pub(super) fn read<T: FromValue>(value: &Value, path: &str) -> Result<T, BridgeError> {
     T::from_value(value.clone()).map_err(|e| decode_error(path, e))
@@ -115,7 +118,7 @@ fn unknown(response_id: &str, index: usize, value: Value) -> AssistantContent {
 pub(super) fn decode(
     body: &[u8],
     context: &DecodeContext,
-    reasoning_field: ReasoningField,
+    reasoning_config: ReasoningConfig,
 ) -> Result<Response, BridgeError> {
     let value: Value = serde_json::from_slice(body).map_err(|e| decode_error("", e.to_string()))?;
     if !value.is_object() {
@@ -157,16 +160,10 @@ pub(super) fn decode(
             "required content field missing",
         ));
     }
-    let mut content = Vec::new();
-    if let Some(text) = decode_reasoning(message, "/choices/0/message", reasoning_field)? {
-        content.push(AssistantContent::Reasoning {
-            id: format!("{id}:0"),
-            provider_id: None,
-            text: Some(text),
-            summary: Vec::new(),
-            opaque: None,
-        });
-    }
+    let mut content = reasoning_config
+        .decode(message, "/choices/0/message", false)
+        .map_err(as_decode_error)?
+        .into_content(&id);
     match &message["content"] {
         Value::Null => {}
         Value::String(text) => content.push(AssistantContent::Text {
@@ -241,22 +238,38 @@ pub(super) fn decode(
     })
 }
 
-pub(super) struct EncodedContent {
-    pub(super) text: Option<String>,
-    pub(super) calls: Vec<Value>,
-    pub(super) reasoning: Option<(&'static str, String)>,
+pub(super) struct EncodedContent<'a> {
+    text: Option<String>,
+    calls: Vec<Value>,
+    reasoning: Option<(&'static str, String)>,
+    details: Vec<DetailValue<'a>>,
 }
 
-pub(super) fn encode_content(
-    content: &[AssistantContent],
+impl EncodedContent<'_> {
+    pub(super) fn into_message(self, field: ReasoningField) -> Value {
+        let mut message = json!({"role":"assistant","content":self.text});
+        if let Some((name, text)) = self.reasoning {
+            message[name] = json!(text);
+        }
+        write_details(&mut message, field, self.details, 0);
+        if !self.calls.is_empty() {
+            message["tool_calls"] = json!(self.calls);
+        }
+        message
+    }
+}
+
+pub(super) fn encode_content<'a>(
+    content: &'a [AssistantContent],
     path: &str,
     options: &ConversionOptions,
     losses: &mut Vec<ConversionLoss>,
-    reasoning_field: ReasoningField,
-) -> Result<EncodedContent, BridgeError> {
+    reasoning_config: ReasoningConfig,
+) -> Result<EncodedContent<'a>, BridgeError> {
     let mut text: Option<String> = None;
     let mut calls = Vec::new();
     let mut reasoning = None;
+    let mut details = Vec::new();
     for (i, item) in content.iter().enumerate() {
         let path = format!("{path}/{i}");
         match item {
@@ -295,7 +308,15 @@ pub(super) fn encode_content(
                 opaque,
                 ..
             } => {
-                if let (Some(name), Some(text)) = (reasoning_field.name(), text)
+                if reasoning_config.details {
+                    if provider_id.is_some()
+                        || (text.is_none() && opaque.is_none() && summary.is_empty())
+                    {
+                        omit(options, losses, LossScope::Reasoning, &path)?;
+                    } else {
+                        append_details(&mut details, text.as_deref(), summary, opaque.as_deref());
+                    }
+                } else if let (Some(name), Some(text)) = (reasoning_config.field.name(), text)
                     && reasoning.is_none()
                     && provider_id.is_none()
                     && summary.is_empty()
@@ -322,13 +343,14 @@ pub(super) fn encode_content(
         text,
         calls,
         reasoning,
+        details,
     })
 }
 
 pub(super) fn encode(
     response: &Response,
     options: &ConversionOptions,
-    reasoning_field: ReasoningField,
+    reasoning_config: ReasoningConfig,
 ) -> Result<Encoded, BridgeError> {
     let created = response
         .created_at
@@ -340,15 +362,10 @@ pub(super) fn encode(
         "/content",
         options,
         &mut losses,
-        reasoning_field,
+        reasoning_config,
     )?;
-    let mut message = json!({"role":"assistant","content":content.text,"refusal":null});
-    if let Some((name, text)) = content.reasoning {
-        message[name] = json!(text);
-    }
-    if !content.calls.is_empty() {
-        message["tool_calls"] = json!(content.calls);
-    }
+    let mut message = content.into_message(reasoning_config.field);
+    message["refusal"] = Value::Null;
     let mut body = Map::from_iter([
         ("id".into(), json!(response.id)),
         ("created".into(), json!(created)),

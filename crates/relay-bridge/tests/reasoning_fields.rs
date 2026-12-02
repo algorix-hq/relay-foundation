@@ -98,6 +98,25 @@ fn reasoning_text(index: u32, text: &str) -> StreamEvent {
     }
 }
 
+fn reasoning_summary(index: u32, summary_index: u32, text: &str) -> StreamEvent {
+    StreamEvent::Delta {
+        index,
+        delta: StreamDelta::ReasoningSummary {
+            summary_index,
+            text: text.into(),
+        },
+    }
+}
+
+fn reasoning_opaque(index: u32, value: &str) -> StreamEvent {
+    StreamEvent::Delta {
+        index,
+        delta: StreamDelta::ReasoningOpaque {
+            value: value.into(),
+        },
+    }
+}
+
 fn stop() -> StreamEvent {
     StreamEvent::Stop {
         stop_reason: StopReason::EndTurn,
@@ -980,4 +999,771 @@ fn streams_reject_or_report_reasoning_without_text_identity_and_extra_blocks() {
             }
         }
     }
+}
+
+#[test]
+fn structured_response_keeps_array_order_and_replays_on_the_next_request() {
+    let bridge = ChatCompletionsBridge::new()
+        .with_reasoning_details(true)
+        .with_reasoning_field(ReasoningField::Reasoning);
+    let output = bridge
+        .decode_response(
+            wire_response(json!({
+                "role":"assistant","content":"answer","reasoning":"first second",
+                "reasoning_details":[
+                    {"type":"reasoning.text","text":"first","signature":"offline-signature",
+                        "index":9,"format":"anthropic-claude-v1"},
+                    {"type":"reasoning.encrypted","data":"offline-encrypted","index":3},
+                    {"type":"reasoning.summary","summary":"overview","format":"openai-responses-v1"},
+                    {"type":"reasoning.text","text":" second"}
+                ]
+            })).to_string().as_bytes(),
+            &context(),
+        )
+        .expect("structured provider response");
+    assert_eq!(
+        output.content,
+        response(json!([
+            {"type":"reasoning","id":"r:0","text":"first","opaque":"offline-signature"},
+            {"type":"reasoning","id":"r:1","opaque":"offline-encrypted"},
+            {"type":"reasoning","id":"r:2","summary":["overview"]},
+            {"type":"reasoning","id":"r:3","text":" second"},
+            {"type":"text","id":"r:4","text":"answer"}
+        ]))
+        .content
+    );
+
+    let mut next = request(json!([]));
+    next.messages = vec![
+        Message::Assistant {
+            content: output.content,
+        },
+        Message::User {
+            content: vec![UserContent::Text(TextPart {
+                text: "follow-up".into(),
+                cache_control: None,
+            })],
+        },
+    ];
+    let encoded = bridge
+        .encode_request(&next, &ConversionOptions::default())
+        .expect("strict replay");
+    assert!(encoded.losses.is_empty());
+    let history = &encoded.body["messages"][0];
+    assert_eq!(history["reasoning"], "first second");
+    assert_eq!(
+        history["reasoning_details"],
+        json!([
+            {"type":"reasoning.text","text":"first","signature":"offline-signature","index":0,"format":"unknown"},
+            {"type":"reasoning.encrypted","data":"offline-encrypted","index":1,"format":"unknown"},
+            {"type":"reasoning.summary","summary":"overview","index":2,"format":"unknown"},
+            {"type":"reasoning.text","text":" second","index":3,"format":"unknown"}
+        ])
+    );
+    let replayed = bridge
+        .decode_request(encoded.body.to_string().as_bytes())
+        .expect("decode replay");
+    let expected_history: Message = serde_json::from_value(json!({
+        "role":"assistant","content":[
+            {"type":"reasoning","id":"/messages/0:0","text":"first","opaque":"offline-signature"},
+            {"type":"reasoning","id":"/messages/0:1","opaque":"offline-encrypted"},
+            {"type":"reasoning","id":"/messages/0:2","summary":["overview"]},
+            {"type":"reasoning","id":"/messages/0:3","text":" second"},
+            {"type":"text","id":"/messages/0:4","text":"answer"}
+        ]
+    }))
+    .expect("expected history");
+    assert_eq!(replayed.messages[0], expected_history);
+}
+
+#[test]
+fn structured_response_encoding_normalizes_compound_items_without_a_plain_field() {
+    let bridge = ChatCompletionsBridge::new().with_reasoning_details(true);
+    let input = request(json!([]));
+    let output = response(json!([
+        {"type":"reasoning","id":"signed","summary":["first","second"],"text":"thought","opaque":"signature"},
+        {"type":"reasoning","id":"hidden","summary":["third"],"opaque":"encrypted"},
+        {"type":"reasoning","id":"empty_text","text":""}
+    ]));
+    let encoded = bridge
+        .encode_response(&input, &output, &ConversionOptions::default())
+        .expect("strict details response");
+    assert!(encoded.losses.is_empty());
+    let message = &encoded.body["choices"][0]["message"];
+    assert!(message.get("reasoning").is_none() && message.get("reasoning_content").is_none());
+    assert_eq!(
+        message["reasoning_details"],
+        json!([
+            {"type":"reasoning.summary","summary":"first","index":0,"format":"unknown"},
+            {"type":"reasoning.summary","summary":"second","index":1,"format":"unknown"},
+            {"type":"reasoning.text","text":"thought","signature":"signature","index":2,"format":"unknown"},
+            {"type":"reasoning.summary","summary":"third","index":3,"format":"unknown"},
+            {"type":"reasoning.encrypted","data":"encrypted","index":4,"format":"unknown"},
+            {"type":"reasoning.text","text":"","index":5,"format":"unknown"}
+        ])
+    );
+    let roundtrip = bridge
+        .decode_response(encoded.body.to_string().as_bytes(), &context())
+        .expect("decode normalized response");
+    assert_eq!(
+        roundtrip.content,
+        response(json!([
+            {"type":"reasoning","id":"r:0","summary":["first"]},
+            {"type":"reasoning","id":"r:1","summary":["second"]},
+            {"type":"reasoning","id":"r:2","text":"thought","opaque":"signature"},
+            {"type":"reasoning","id":"r:3","summary":["third"]},
+            {"type":"reasoning","id":"r:4","opaque":"encrypted"},
+            {"type":"reasoning","id":"r:5","text":""}
+        ]))
+        .content
+    );
+}
+
+#[test]
+fn structured_reasoning_rejects_conflicts_malformed_entries_and_unreplayable_metadata() {
+    let bridge = ChatCompletionsBridge::new()
+        .with_reasoning_field(ReasoningField::Reasoning)
+        .with_reasoning_details(true);
+    use ConversionErrorKind::{Invalid, Unrepresentable};
+    for (extra, suffix, kind) in [
+        (
+            json!({"reasoning":"different","reasoning_details":[{"type":"reasoning.text","text":"thought"}]}),
+            "/reasoning_details",
+            Invalid,
+        ),
+        (
+            json!({"reasoning_content":"thought","reasoning_details":[{"type":"reasoning.text","text":"thought"}]}),
+            "/reasoning_content",
+            Unrepresentable,
+        ),
+        (
+            json!({"reasoning_details":[{"type":"reasoning.text","text":"thought","id":"provider-item"}]}),
+            "/reasoning_details/0/id",
+            Unrepresentable,
+        ),
+        (
+            json!({"reasoning_details":[{"type":"reasoning.text","text":"thought","id":null}]}),
+            "/reasoning_details/0/id",
+            Unrepresentable,
+        ),
+        (
+            json!({"reasoning_details":[{"type":"reasoning.text","text":"thought","format":4}]}),
+            "/reasoning_details/0/format",
+            Invalid,
+        ),
+        (
+            json!({"reasoning_details":[{"type":"reasoning.text","text":"thought","index":-1}]}),
+            "/reasoning_details/0/index",
+            Invalid,
+        ),
+        (
+            json!({"reasoning_details":[{"type":"reasoning.text","text":"thought","signature":false}]}),
+            "/reasoning_details/0/signature",
+            Invalid,
+        ),
+        (
+            json!({"reasoning_details":[{"type":"reasoning.encrypted","data":null}]}),
+            "/reasoning_details/0/data",
+            Invalid,
+        ),
+        (
+            json!({"reasoning_details":[{"type":"reasoning.summary"}]}),
+            "/reasoning_details/0/summary",
+            Invalid,
+        ),
+        (
+            json!({"reasoning_details":[{"type":"reasoning.future","data":"offline"}]}),
+            "/reasoning_details/0/type",
+            Unrepresentable,
+        ),
+        (
+            json!({"reasoning_details":[{"type":"reasoning.summary","summary":"s","data":"offline"}]}),
+            "/reasoning_details/0/data",
+            Unrepresentable,
+        ),
+        (
+            json!({"reasoning_details":[null]}),
+            "/reasoning_details/0",
+            Invalid,
+        ),
+    ] {
+        let mut message = extra.clone();
+        message["role"] = json!("assistant");
+        message["content"] = Value::Null;
+        let input = json!({"model":"m","messages":[message.clone()]});
+        assert!(
+            matches!(
+                bridge.decode_request(input.to_string().as_bytes()),
+                Err(BridgeError::Conversion(error))
+                    if error.kind == kind && error.path == format!("/messages/0{suffix}")
+            ),
+            "history {extra}"
+        );
+        assert!(
+            matches!(
+                bridge.decode_response(wire_response(message).to_string().as_bytes(), &context()),
+                Err(BridgeError::Decode(error)) if error.path == format!("/choices/0/message{suffix}")
+            ),
+            "response {extra}"
+        );
+    }
+}
+
+#[test]
+fn enabled_details_treat_null_and_empty_array_as_absent() {
+    let bridge = ChatCompletionsBridge::new()
+        .with_reasoning_field(ReasoningField::ReasoningContent)
+        .with_reasoning_details(true);
+    for details in [Value::Null, json!([])] {
+        let message = json!({"role":"assistant","content":"answer","reasoning_details":details});
+        let wire = json!({"model":"m","messages":[message.clone()]});
+        let input = bridge
+            .decode_request(wire.to_string().as_bytes())
+            .expect("history");
+        let output = bridge
+            .decode_response(wire_response(message).to_string().as_bytes(), &context())
+            .expect("response");
+        assert!(matches!(&input.messages[0], Message::Assistant { content }
+            if matches!(content.as_slice(), [AssistantContent::Text { text, .. }] if text == "answer")));
+        assert!(
+            matches!(output.content.as_slice(), [AssistantContent::Text { text, .. }] if text == "answer")
+        );
+        let encoded = bridge
+            .encode_response(&input, &output, &ConversionOptions::default())
+            .expect("encode response");
+        assert!(
+            encoded.body["choices"][0]["message"]
+                .get("reasoning_details")
+                .is_none()
+        );
+
+        let mut decoder = bridge.stream_decoder(&context());
+        let mut events = Vec::new();
+        decoder
+            .push(chunk(json!({"reasoning_details":details})), &mut events)
+            .expect("empty details");
+        assert!(matches!(events.as_slice(), [StreamEvent::Start { .. }]));
+    }
+}
+
+#[test]
+fn provider_reasoning_identity_requires_explicit_loss_even_with_details_enabled() {
+    let bridge = ChatCompletionsBridge::new().with_reasoning_details(true);
+    let input = request(json!([
+        {"type":"reasoning","id":"neutral","provider_id":"provider","opaque":"must-not-leak"}
+    ]));
+    assert_unrepresentable(
+        bridge
+            .encode_request(&input, &ConversionOptions::default())
+            .expect_err("identity is unrepresentable"),
+    );
+    let encoded = bridge
+        .encode_request(
+            &input,
+            &ConversionOptions {
+                allow_loss: [LossScope::Reasoning].into(),
+            },
+        )
+        .expect("allowed omission");
+    assert_eq!(encoded.losses[0].path, "/messages/0/content/0");
+    assert!(
+        encoded.body["messages"][0]
+            .get("reasoning_details")
+            .is_none()
+    );
+}
+
+#[test]
+fn indexed_details_stream_text_summary_and_late_opaque_once_in_item_order() {
+    let bridge = ChatCompletionsBridge::new()
+        .with_reasoning_field(ReasoningField::Reasoning)
+        .with_reasoning_details(true);
+    let mut decoder = bridge.stream_decoder(&context());
+    let mut events = Vec::new();
+    decoder
+        .push(chunk(json!({"role":"assistant"})), &mut events)
+        .expect("start");
+    events.clear();
+    for (delta, expected) in [
+        (
+            json!({"reasoning":"thin","reasoning_details":[
+                {"type":"reasoning.text","index":3,"text":"thin","format":"anthropic-claude-v1"}
+            ]}),
+            vec![reasoning_start(0), reasoning_text(0, "thin")],
+        ),
+        (
+            json!({"reasoning":"king","reasoning_details":[
+                {"type":"reasoning.text","index":3,"text":"king"},
+                {"type":"reasoning.summary","index":7,"summary":"sum"}
+            ]}),
+            vec![
+                reasoning_text(0, "king"),
+                reasoning_start(1),
+                reasoning_summary(1, 0, "sum"),
+            ],
+        ),
+        (
+            json!({"reasoning_details":[
+                {"type":"reasoning.text","index":3,"signature":"offline-signature"},
+                {"type":"reasoning.summary","index":7,"summary":"mary"}
+            ]}),
+            vec![
+                reasoning_opaque(0, "offline-signature"),
+                reasoning_summary(1, 0, "mary"),
+            ],
+        ),
+        (
+            json!({"reasoning_details":[
+                {"type":"reasoning.text","index":3,"text":null,"signature":"offline-signature"}
+            ]}),
+            vec![],
+        ),
+    ] {
+        decoder
+            .push(chunk(delta), &mut events)
+            .expect("reasoning delta");
+        assert_eq!(events, expected);
+        events.clear();
+    }
+    let encrypted = json!({"reasoning_details":[
+        {"type":"reasoning.encrypted","index":9,"data":"offline-encrypted"}
+    ]});
+    let mut finish = chunks(&[chunk(encrypted.clone())]).remove(0);
+    finish["choices"][0]["finish_reason"] = json!("stop");
+    decoder
+        .push(
+            Frame {
+                event: None,
+                data: finish.to_string(),
+            },
+            &mut events,
+        )
+        .expect("terminal data");
+    assert_eq!(
+        events,
+        [reasoning_start(2), reasoning_opaque(2, "offline-encrypted")]
+    );
+    events.clear();
+    decoder
+        .push(chunk(encrypted), &mut events)
+        .expect("repeated encrypted value");
+    assert!(events.is_empty());
+    decoder
+        .push(
+            Frame {
+                event: None,
+                data: "[DONE]".into(),
+            },
+            &mut events,
+        )
+        .expect("done");
+    decoder.finish(&mut events).expect("complete");
+    assert_eq!(
+        events,
+        [
+            StreamEvent::ItemEnd { index: 0 },
+            StreamEvent::ItemEnd { index: 1 },
+            StreamEvent::ItemEnd { index: 2 },
+            StreamEvent::Stop {
+                stop_reason: StopReason::EndTurn,
+                usage: None
+            }
+        ]
+    );
+}
+
+#[test]
+fn unindexed_stream_details_use_stable_positions_within_each_kind() {
+    let bridge = ChatCompletionsBridge::new().with_reasoning_details(true);
+    let mut decoder = bridge.stream_decoder(&context());
+    let mut events = Vec::new();
+    decoder
+        .push(chunk(json!({"role":"assistant"})), &mut events)
+        .expect("start");
+    events.clear();
+    decoder
+        .push(
+            chunk(json!({"reasoning_details":[
+                {"type":"reasoning.text","text":"first"},
+                {"type":"reasoning.text","text":"second"}
+            ]})),
+            &mut events,
+        )
+        .expect("two unindexed starts");
+    assert_eq!(
+        events,
+        [
+            reasoning_start(0),
+            reasoning_text(0, "first"),
+            reasoning_start(1),
+            reasoning_text(1, "second")
+        ]
+    );
+    events.clear();
+    decoder
+        .push(
+            chunk(json!({"reasoning_details":[
+                {"type":"reasoning.encrypted","data":"terminal"},
+                {"type":"reasoning.text","text":" continued"},
+                {"type":"reasoning.text","signature":"second-signature"}
+            ]})),
+            &mut events,
+        )
+        .expect("unindexed continuations");
+    assert_eq!(
+        events,
+        [
+            reasoning_start(2),
+            reasoning_opaque(2, "terminal"),
+            reasoning_text(0, " continued"),
+            reasoning_opaque(1, "second-signature"),
+        ]
+    );
+}
+
+#[test]
+fn streaming_rejects_ambiguous_correlation_and_contradictory_updates() {
+    let bridge = ChatCompletionsBridge::new()
+        .with_reasoning_field(ReasoningField::Reasoning)
+        .with_reasoning_details(true);
+    let signed = json!({"reasoning_details":[
+        {"type":"reasoning.text","index":2,"text":"thought","signature":"first"}
+    ]});
+    for (prefix, conflicting) in [
+        (
+            signed.clone(),
+            json!({"reasoning_details":[{"type":"reasoning.text","index":2,"signature":"changed"}]}),
+        ),
+        (
+            signed.clone(),
+            json!({"reasoning_details":[{"type":"reasoning.encrypted","index":2,"data":"first"}]}),
+        ),
+        (
+            signed.clone(),
+            json!({"reasoning_details":[{"type":"reasoning.summary","index":1,"summary":"too late"}]}),
+        ),
+        (
+            signed.clone(),
+            json!({"reasoning_details":[{"type":"reasoning.text","text":"no index"}]}),
+        ),
+        (signed.clone(), json!({"reasoning":"unmatched plain delta"})),
+        (json!({"reasoning":"plain first"}), signed.clone()),
+        (
+            json!({}),
+            json!({"reasoning":"different","reasoning_details":[{"type":"reasoning.text","text":"thought"}]}),
+        ),
+        (
+            json!({}),
+            json!({"reasoning_details":[{"type":"reasoning.text","index":2,"signature":"orphan"}]}),
+        ),
+    ] {
+        let mut decoder = bridge.stream_decoder(&context());
+        let mut events = Vec::new();
+        decoder
+            .push(chunk(prefix), &mut events)
+            .expect("valid prefix");
+        assert!(
+            matches!(decoder.push(chunk(conflicting.clone()), &mut events),
+            Err(BridgeError::Decode(error)) if error.path.starts_with("/choices/0/delta/reasoning_details")),
+            "{conflicting}"
+        );
+    }
+}
+
+#[test]
+fn streaming_encoder_buffers_complete_details_and_preserves_item_start_order() {
+    let bridge = ChatCompletionsBridge::new()
+        .with_reasoning_field(ReasoningField::ReasoningContent)
+        .with_reasoning_details(true);
+    let mut encoder = bridge.stream_encoder(&request(json!([])), &ConversionOptions::default());
+    let mut frames = Vec::new();
+    let mut losses = Vec::new();
+    for event in [
+        start(),
+        reasoning_start(0),
+        reasoning_text(0, "thin"),
+        reasoning_start(1),
+        reasoning_opaque(1, "offline-encrypted"),
+        StreamEvent::ItemEnd { index: 1 },
+        StreamEvent::ItemStart {
+            index: 2,
+            id: "r:2".into(),
+            provider_id: None,
+            item: StreamItem::Text,
+        },
+        StreamEvent::Delta {
+            index: 2,
+            delta: StreamDelta::Text {
+                text: "answer".into(),
+            },
+        },
+        StreamEvent::ItemEnd { index: 2 },
+        reasoning_summary(0, 1, "second"),
+        reasoning_summary(0, 0, "first "),
+        reasoning_summary(0, 0, "summary"),
+        reasoning_text(0, "king"),
+        reasoning_opaque(0, "offline-signature"),
+        reasoning_opaque(0, "offline-signature"),
+    ] {
+        encoder
+            .push(&event, &mut frames, &mut losses)
+            .expect("buffered stream");
+        assert_eq!(frames.len(), 1, "only role until the first item ends");
+    }
+    for event in [StreamEvent::ItemEnd { index: 0 }, stop()] {
+        encoder
+            .push(&event, &mut frames, &mut losses)
+            .expect("complete stream");
+    }
+    encoder
+        .finish(&mut frames, &mut losses)
+        .expect("finished stream");
+    assert!(losses.is_empty());
+    let values = chunks(&frames);
+    assert_eq!(
+        values[1]["choices"][0]["delta"],
+        json!({
+            "reasoning_content":"thinking",
+            "reasoning_details":[
+                {"type":"reasoning.summary","summary":"first summary","index":0,"format":"unknown"},
+                {"type":"reasoning.summary","summary":"second","index":1,"format":"unknown"},
+                {"type":"reasoning.text","text":"thinking","signature":"offline-signature","index":2,"format":"unknown"}
+            ]
+        })
+    );
+    assert_eq!(
+        values[2]["choices"][0]["delta"],
+        json!({
+            "reasoning_details":[{"type":"reasoning.encrypted","data":"offline-encrypted","index":3,"format":"unknown"}]
+        })
+    );
+    assert_eq!(values[4]["choices"][0]["delta"]["content"], "answer");
+
+    let mut decoder = bridge.stream_decoder(&context());
+    let mut events = Vec::new();
+    for frame in frames {
+        decoder
+            .push(frame, &mut events)
+            .expect("decode normalized stream");
+    }
+    decoder.finish(&mut events).expect("complete stream");
+    let reasoning_deltas = events
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                StreamEvent::Delta {
+                    delta: StreamDelta::ReasoningText { .. }
+                        | StreamDelta::ReasoningSummary { .. }
+                        | StreamDelta::ReasoningOpaque { .. },
+                    ..
+                }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reasoning_deltas,
+        [
+            reasoning_summary(0, 0, "first summary"),
+            reasoning_summary(1, 0, "second"),
+            reasoning_text(2, "thinking"),
+            reasoning_opaque(2, "offline-signature"),
+            reasoning_opaque(3, "offline-encrypted"),
+        ]
+    );
+}
+
+#[test]
+fn late_provider_identity_drops_the_whole_buffered_reasoning_item_only_with_permission() {
+    let bridge = ChatCompletionsBridge::new().with_reasoning_details(true);
+    for allow_loss in [false, true] {
+        let options = ConversionOptions {
+            allow_loss: if allow_loss {
+                [LossScope::Reasoning].into()
+            } else {
+                Default::default()
+            },
+        };
+        let mut encoder = bridge.stream_encoder(&request(json!([])), &options);
+        let mut frames = Vec::new();
+        let mut losses = Vec::new();
+        for event in [
+            start(),
+            reasoning_start(0),
+            reasoning_text(0, "must not leak"),
+        ] {
+            encoder
+                .push(&event, &mut frames, &mut losses)
+                .expect("buffer prefix");
+        }
+        let result = encoder.push(
+            &StreamEvent::Metadata(MetadataScope::Item {
+                index: 0,
+                provider_id: Some("unreplayable".into()),
+                call_id: None,
+                name: None,
+            }),
+            &mut frames,
+            &mut losses,
+        );
+        if allow_loss {
+            result.expect("explicit loss");
+            for event in [
+                StreamEvent::ItemEnd { index: 0 },
+                reasoning_start(1),
+                reasoning_text(1, "kept"),
+                StreamEvent::ItemEnd { index: 1 },
+                stop(),
+            ] {
+                encoder
+                    .push(&event, &mut frames, &mut losses)
+                    .expect("encode remainder");
+            }
+            let values = chunks(&frames);
+            assert_eq!(
+                values[1]["choices"][0]["delta"]["reasoning_details"][0],
+                json!({"type":"reasoning.text","text":"kept","index":0,"format":"unknown"})
+            );
+            assert_eq!(losses.len(), 1);
+            assert_eq!(losses[0].path, "/items/0");
+        } else {
+            assert_unrepresentable(result.expect_err("strict identity"));
+            assert!(losses.is_empty());
+        }
+        assert!(
+            frames
+                .iter()
+                .all(|frame| !frame.data.contains("must not leak"))
+        );
+    }
+}
+
+#[test]
+fn summary_alias_decodes_as_one_summary_and_one_encrypted_item_in_history_and_response() {
+    let bridge = ChatCompletionsBridge::new()
+        .with_reasoning_field(ReasoningField::Reasoning)
+        .with_reasoning_details(true);
+    let mut message = json!({
+        "role":"assistant","content":null,"reasoning":"Let me calculate...",
+        "reasoning_details":[
+            {"type":"reasoning.summary","summary":"Let me calculate...","format":"openai-responses-v1"},
+            {"type":"reasoning.encrypted","data":"offline-encrypted","format":"openai-responses-v1"}
+        ]
+    });
+    let wire = json!({"model":"m","messages":[message.clone()]});
+    let input = bridge
+        .decode_request(wire.to_string().as_bytes())
+        .expect("history summary alias");
+    let output = bridge
+        .decode_response(
+            wire_response(message.clone()).to_string().as_bytes(),
+            &context(),
+        )
+        .expect("response summary alias");
+    let Message::Assistant { content } = &input.messages[0] else {
+        panic!("assistant history");
+    };
+    for content in [content, &output.content] {
+        assert!(matches!(content.as_slice(), [
+            AssistantContent::Reasoning { text: None, summary, opaque: None, .. },
+            AssistantContent::Reasoning { text: None, opaque: Some(data), .. },
+        ] if summary == &["Let me calculate..."] && data == "offline-encrypted"));
+    }
+
+    message["reasoning"] = json!("Let me calculate... extra");
+    assert!(matches!(
+        bridge.decode_response(wire_response(message).to_string().as_bytes(), &context()),
+        Err(BridgeError::Decode(error)) if error.path == "/choices/0/message/reasoning_details"
+    ));
+}
+
+#[test]
+fn summary_alias_encodes_from_ordered_summaries_in_history_and_response() {
+    let bridge = ChatCompletionsBridge::new()
+        .with_reasoning_field(ReasoningField::Reasoning)
+        .with_reasoning_details(true);
+    let content = json!([
+        {"type":"reasoning","id":"summary","summary":["Let me ", "calculate..."]},
+        {"type":"reasoning","id":"encrypted","opaque":"offline-encrypted"}
+    ]);
+    let input = request(content.clone());
+    let output = response(content);
+    let history = bridge
+        .encode_request(&input, &ConversionOptions::default())
+        .expect("encode history");
+    let encoded = bridge
+        .encode_response(&input, &output, &ConversionOptions::default())
+        .expect("encode response");
+    assert!(history.losses.is_empty() && encoded.losses.is_empty());
+    for message in [
+        &history.body["messages"][0],
+        &encoded.body["choices"][0]["message"],
+    ] {
+        assert_eq!(message["reasoning"], "Let me calculate...");
+        assert_eq!(
+            message["reasoning_details"],
+            json!([
+                {"type":"reasoning.summary","summary":"Let me ","format":"unknown","index":0},
+                {"type":"reasoning.summary","summary":"calculate...","format":"unknown","index":1},
+                {"type":"reasoning.encrypted","data":"offline-encrypted","format":"unknown","index":2}
+            ])
+        );
+    }
+    let decoded = bridge
+        .decode_request(history.body.to_string().as_bytes())
+        .expect("replay summary alias");
+    assert!(
+        matches!(&decoded.messages[0], Message::Assistant { content } if matches!(content.as_slice(), [
+        AssistantContent::Reasoning { text: None, summary: first, .. },
+        AssistantContent::Reasoning { text: None, summary: second, .. },
+        AssistantContent::Reasoning { text: None, opaque: Some(data), .. },
+    ] if first == &["Let me "] && second == &["calculate..."] && data == "offline-encrypted"))
+    );
+}
+
+#[test]
+fn summary_alias_streams_summary_fragments_without_duplicate_text() {
+    let bridge = ChatCompletionsBridge::new()
+        .with_reasoning_field(ReasoningField::Reasoning)
+        .with_reasoning_details(true);
+    let mut decoder = bridge.stream_decoder(&context());
+    let mut events = Vec::new();
+    decoder
+        .push(chunk(json!({"role":"assistant"})), &mut events)
+        .expect("start");
+    events.clear();
+    decoder
+        .push(
+            chunk(json!({
+                "reasoning":"Let me ",
+                "reasoning_details":[{"type":"reasoning.summary","summary":"Let me ","index":0}]
+            })),
+            &mut events,
+        )
+        .expect("summary fragment");
+    assert_eq!(
+        events,
+        [reasoning_start(0), reasoning_summary(0, 0, "Let me ")]
+    );
+    events.clear();
+    decoder
+        .push(
+            chunk(json!({
+                "reasoning":"calculate...",
+                "reasoning_details":[
+                    {"type":"reasoning.summary","summary":"calculate...","index":0},
+                    {"type":"reasoning.encrypted","data":"offline-encrypted","index":1}
+                ]
+            })),
+            &mut events,
+        )
+        .expect("summary and encrypted delta");
+    assert_eq!(
+        events,
+        [
+            reasoning_summary(0, 0, "calculate..."),
+            reasoning_start(1),
+            reasoning_opaque(1, "offline-encrypted"),
+        ]
+    );
 }

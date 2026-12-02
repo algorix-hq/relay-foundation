@@ -4,9 +4,10 @@ use relay_adapter::providers::{
     anthropic::AnthropicAdapter, openai::OpenAiAdapter, openai_compatible::OpenAiCompatibleAdapter,
 };
 use relay_adapter::{Adapter, AdapterExt, Headers, Method, ModelPage};
-use relay_bridge::LossScope;
+use relay_bridge::{LossScope, ReasoningField};
 use relay_protocol::{
-    Error, ProviderError, ProviderErrorCategory as Category, Request, RetryAfter, StreamEvent,
+    AssistantContent, Error, Message, ProviderError, ProviderErrorCategory as Category, Request,
+    RetryAfter, StreamEvent,
 };
 use serde_json::{Value, json};
 
@@ -649,6 +650,65 @@ fn http_success_error_envelopes_are_provider_errors_but_malformed_successes_are_
             adapter.parse_response(200, &Headers::default(), b"invalid"),
             Err(Error::Decode(_))
         ));
+    }
+}
+
+#[test]
+fn compatible_adapter_accepts_and_replays_structured_reasoning_in_both_builder_orders() {
+    let endpoint = "https://gateway.example/v1/chat/completions";
+    let provider_body = br#"{
+        "id":"r","object":"chat.completion","model":"m","created":10,
+        "choices":[{"index":0,"finish_reason":"stop","message":{
+            "role":"assistant","content":"answer","reasoning":"thinking",
+            "reasoning_details":[{"type":"reasoning.text","text":"thinking",
+                "signature":"offline-signature","format":"anthropic-claude-v1"}]
+        }}]
+    }"#;
+    for adapter in [
+        OpenAiCompatibleAdapter::new(endpoint)
+            .reasoning_details(true)
+            .reasoning_field(ReasoningField::Reasoning),
+        OpenAiCompatibleAdapter::new(endpoint)
+            .reasoning_field(ReasoningField::Reasoning)
+            .reasoning_details(true),
+    ] {
+        let response = adapter
+            .parse_response(200, &Headers::default(), provider_body)
+            .expect("structured response");
+        assert!(matches!(response.content.as_slice(), [
+            AssistantContent::Reasoning { text: Some(text), opaque: Some(opaque), .. },
+            AssistantContent::Text { .. },
+        ] if text == "thinking" && opaque == "offline-signature"));
+
+        let mut next = input();
+        next.messages.insert(
+            0,
+            Message::Assistant {
+                content: response.content,
+            },
+        );
+        let (built, losses) = adapter.build_request(&next).expect("replay reasoning");
+        assert!(losses.is_empty());
+        let body: Value = serde_json::from_slice(&built.body).expect("JSON");
+        assert_eq!(body["max_tokens"], 16);
+        assert_eq!(body["messages"][0]["reasoning"], "thinking");
+        assert_eq!(
+            body["messages"][0]["reasoning_details"][0]["signature"],
+            "offline-signature"
+        );
+    }
+
+    for adapter in [
+        OpenAiCompatibleAdapter::new(endpoint).reasoning_field(ReasoningField::Reasoning),
+        OpenAiCompatibleAdapter::new(endpoint)
+            .reasoning_field(ReasoningField::Reasoning)
+            .reasoning_details(true)
+            .reasoning_details(false),
+    ] {
+        assert!(
+            matches!(adapter.parse_response(200, &Headers::default(), provider_body),
+            Err(Error::Decode(error)) if error.path == "/choices/0/message/reasoning_details")
+        );
     }
 }
 
