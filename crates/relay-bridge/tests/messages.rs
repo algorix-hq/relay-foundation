@@ -867,6 +867,28 @@ fn stream_preserves_text_tool_fragments_signatures_and_cumulative_usage() {
 }
 
 #[test]
+fn completed_tool_without_input_deltas_preserves_the_empty_object() {
+    let mut decoder = MessagesBridge::new().stream_decoder(&context());
+    let mut events = Vec::new();
+    for name in [
+        "stream/00-start.json",
+        "stream/10-tool-start.json",
+        "stream/13-tool-stop.json",
+    ] {
+        decoder
+            .push(wire_frame(&fixture(name)), &mut events)
+            .expect("valid frame");
+    }
+    assert!(events.ends_with(&[
+        StreamEvent::Delta {
+            index: 0,
+            delta: StreamDelta::ToolCallArguments { text: "{}".into() },
+        },
+        StreamEvent::ItemEnd { index: 0 }
+    ]));
+}
+
+#[test]
 fn stream_unknowns_keep_raw_values_with_bridge_assigned_indices() {
     let mut decoder = MessagesBridge::new().stream_decoder(&context());
     let mut events = Vec::new();

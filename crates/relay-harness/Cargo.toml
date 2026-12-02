@@ -1,0 +1,19 @@
+[package]
+name = "relay-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Single model steps with application-owned capabilities and transcripts."
+
+[dependencies]
+relay-protocol.workspace = true
+futures-core = "0.3"
+serde_json.workspace = true
+
+[dev-dependencies]
+futures-executor = "0.3"
+
+[lints]
+workspace = true

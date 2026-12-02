@@ -26,6 +26,7 @@ struct DecodedBlock {
     index: u32,
     kind: StreamItem,
     opaque: String,
+    empty_tool_input: bool,
     open: bool,
 }
 
@@ -129,6 +130,7 @@ impl Decoder {
                     .checked_add(1)
                     .ok_or_else(|| invalid("/index", "too many stream items"))?;
                 let mut opaque = String::new();
+                let mut empty_tool_input = false;
                 let initial = match block_kind.as_str() {
                     "text" => {
                         let text = string(&block["text"], "/content_block/text")?;
@@ -138,7 +140,8 @@ impl Decoder {
                         let input = block
                             .get("input")
                             .ok_or_else(|| invalid("/content_block/input", "missing tool input"))?;
-                        (input != &json!({})).then(|| StreamDelta::ToolCallArguments {
+                        empty_tool_input = input == &json!({});
+                        (!empty_tool_input).then(|| StreamDelta::ToolCallArguments {
                             text: input.to_string(),
                         })
                     }
@@ -192,6 +195,7 @@ impl Decoder {
                         index,
                         kind: item,
                         opaque,
+                        empty_tool_input,
                         open: true,
                     },
                 );
@@ -214,6 +218,7 @@ impl Decoder {
                         text: string(&delta["text"], "/delta/text")?,
                     },
                     ("input_json_delta", StreamItem::ToolCall { .. }) => {
+                        block.empty_tool_input = false;
                         StreamDelta::ToolCallArguments {
                             text: string(&delta["partial_json"], "/delta/partial_json")?,
                         }
@@ -255,6 +260,12 @@ impl Decoder {
                     .filter(|b| b.open)
                     .ok_or_else(|| invalid("/index", "stop for unopened content block"))?;
                 block.open = false;
+                if block.empty_tool_input {
+                    out.push(StreamEvent::Delta {
+                        index: block.index,
+                        delta: StreamDelta::ToolCallArguments { text: "{}".into() },
+                    });
+                }
                 out.push(StreamEvent::ItemEnd { index: block.index });
             }
             "message_delta" => {

@@ -829,6 +829,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "relay-harness"
+version = "0.0.0"
+dependencies = [
+ "futures-core",
+ "futures-executor",
+ "relay-protocol",
+ "serde_json",
+]
+
+[[package]]
 name = "relay-protocol"
 version = "0.0.0"
 dependencies = [

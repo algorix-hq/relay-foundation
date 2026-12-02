@@ -1374,7 +1374,19 @@ The client sends each request once, without retry, timeout, or fallback. The con
 ]
 ```
 
-# 6. Catalog (`relay-catalog`)
+# 6. Agent steps (`relay-harness`)
+
+Run the application in memory with `cargo run -p relay-harness --example in_memory`.
+
+An application supplies `Model`, builds the protocol `Request` (including the model-facing `messages` for this step), then calls `Agent::step`. A step calls the model once. `Step::outcome` contains the normalized response or the failure, and `Step::tool_requests()` provides complete function requests in response order. The application authorizes and executes any chosen tools, builds their protocol tool results, and decides whether to call the model again.
+
+The injected model returns a plain `Response` or a stream of `StreamEvent`s. With `step_with_events`, the application can display each event as it arrives. The step retains all observed events, even on failure. It releases tool requests only after a complete response with a normal end-turn, tool-use, or stop-sequence reason, nonblank tool metadata, and complete JSON-object arguments. Argument text remains byte-for-byte unchanged. Stream stops need a clean end of input; a late stream error still fails the step.
+
+The application can discover local or MCP-backed definitions through `ToolSource` and list and load skills explicitly through `SkillSource`. It chooses how to map those definitions and loaded text into the request. MCP connections and execution live in the application.
+
+`Transcript` is an application-owned append-only log of protocol messages, step outcomes, and compaction records. `Compaction::entries` refers to zero-based positions in that log (end exclusive). Appending a compaction leaves the original entries available; the application decides where to apply its replacement messages and builds each new model request itself.
+
+# 7. Catalog (`relay-catalog`)
 
 ## Loading and validating
 
