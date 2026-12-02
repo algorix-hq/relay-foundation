@@ -1,15 +1,20 @@
 use std::{
-    pin::Pin,
+    convert::Infallible,
+    future::Future,
+    pin::{Pin, pin},
     sync::Mutex,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 
 use futures_core::{Stream, future::BoxFuture};
 use futures_executor::block_on;
-use relay_harness::{Agent, Model, ModelOutput, ModelReply, StepError, ToolRequest};
+use relay_harness::{
+    Agent, Model, ModelOutput, ModelReply, PartialItem, StepError, StepRunError, StepUpdate,
+    ToolRequest,
+};
 use relay_protocol::{
-    AssistantContent, ConversionLoss, Error, MetadataScope, Request, StopReason, StreamDelta,
-    StreamEvent, StreamItem, Timestamp, Usage, Version,
+    AssistantContent, ConversionLoss, Error, MetadataScope, Request, Response, StopReason,
+    StreamDelta, StreamEvent, StreamItem, Timestamp, Usage, Version,
 };
 use serde_json::json;
 
@@ -37,9 +42,9 @@ impl Model for ScriptedModel {
     }
 }
 
-struct RecordedEvents(std::vec::IntoIter<Result<StreamEvent, &'static str>>);
+struct RecordedEvents<I>(I);
 
-impl Stream for RecordedEvents {
+impl<I: Iterator<Item = Result<StreamEvent, &'static str>> + Unpin> Stream for RecordedEvents<I> {
     type Item = Result<StreamEvent, &'static str>;
 
     fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -51,6 +56,13 @@ fn run_stream(
     events: Vec<Result<StreamEvent, &'static str>>,
     on_event: impl FnMut(&StreamEvent),
 ) -> relay_harness::Step<&'static str> {
+    let (agent, request) = scripted(ModelOutput::Stream(Box::pin(RecordedEvents(
+        events.into_iter(),
+    ))));
+    block_on(agent.step_with_events(&request, on_event))
+}
+
+fn scripted(output: ModelOutput<&'static str>) -> (Agent<ScriptedModel>, Request) {
     let request: Request = serde_json::from_value(json!({
         "version": "1",
         "model": "requested",
@@ -60,7 +72,7 @@ fn run_stream(
     .expect("request");
     let model = ScriptedModel {
         reply: Mutex::new(Some(ModelReply {
-            output: ModelOutput::Stream(Box::pin(RecordedEvents(events.into_iter()))),
+            output,
             losses: vec![ConversionLoss {
                 path: "/parameters/temperature".into(),
                 message: "unsupported sampling".into(),
@@ -68,7 +80,7 @@ fn run_stream(
         })),
         expected: request.clone(),
     };
-    block_on(Agent::new(model).step_with_events(&request, on_event))
+    (Agent::new(model), request)
 }
 
 fn start() -> StreamEvent {
@@ -309,5 +321,348 @@ fn model_truncation_keeps_syntactically_valid_arguments_without_releasing_them()
     assert!(matches!(
         &response.content[0],
         AssistantContent::ToolCall { arguments, .. } if arguments == "{}"
+    ));
+}
+
+#[test]
+fn completion_updates_follow_item_end_and_final_response_follows_start_order() {
+    let events = [
+        start(),
+        item(2, StreamItem::Text),
+        tool(8, "lookup"),
+        arguments(8, "{}"),
+        StreamEvent::Delta {
+            index: 8,
+            delta: StreamDelta::Unknown {
+                value: json!({"extra": true}),
+            },
+        },
+        StreamEvent::ItemEnd { index: 8 },
+        StreamEvent::ItemEnd { index: 2 },
+        StreamEvent::Stop {
+            stop_reason: StopReason::ToolUse,
+            usage: None,
+        },
+    ];
+    let source = RecordedEvents(events.clone().into_iter().map(Ok));
+    let (agent, request) = scripted(ModelOutput::Stream(Box::pin(source)));
+    let mut observed = Vec::new();
+    let result = block_on(agent.step_with_observer(&request, |update| {
+        let StepUpdate::Event {
+            event,
+            completed_item,
+        } = update
+        else {
+            panic!("expected a stream update");
+        };
+        observed.push(event.clone());
+        match event {
+            StreamEvent::ItemEnd { index: 8 } => {
+                let completed = completed_item.expect("assembled tool");
+                assert_eq!(completed.index, 8);
+                assert!(matches!(
+                    completed.content,
+                    [
+                        AssistantContent::ToolCall { arguments, .. },
+                        AssistantContent::Unknown { id, value, .. },
+                    ] if arguments == "{}" && id == "item-8:unknown" && value == &json!({"extra": true})
+                ));
+            }
+            StreamEvent::ItemEnd { index: 2 } => {
+                let completed = completed_item.expect("assembled text");
+                assert_eq!(completed.index, 2);
+                assert!(matches!(completed.content, [AssistantContent::Text { .. }]));
+            }
+            _ => assert_eq!(completed_item, None),
+        }
+        Ok::<_, Infallible>(())
+    }));
+    assert_eq!(observed, events);
+    assert_eq!(
+        result.tool_requests().next().expect("tool request").name,
+        "lookup"
+    );
+    assert!(matches!(
+        &result.outcome.expect("response").content[..],
+        [
+            AssistantContent::Text { .. },
+            AssistantContent::ToolCall { .. },
+            AssistantContent::Unknown { .. }
+        ]
+    ));
+}
+
+#[test]
+fn transport_failure_recovers_completed_items_and_unfinished_tool_arguments() {
+    let events = [
+        Ok(start()),
+        Ok(item(3, StreamItem::Text)),
+        Ok(item(
+            5,
+            StreamItem::ToolCall {
+                call_id: None,
+                name: None,
+            },
+        )),
+        Ok(arguments(5, r#"{"key":"#)),
+        Ok(StreamEvent::ItemEnd { index: 3 }),
+        Err("transport dropped"),
+    ];
+    let (agent, request) = scripted(ModelOutput::Stream(Box::pin(RecordedEvents(
+        events.into_iter(),
+    ))));
+    let result = block_on(async { agent.start_step(&request).await.finish().await });
+    assert_eq!(
+        result.outcome,
+        Err(StepRunError::Step(StepError::Model("transport dropped")))
+    );
+    assert!(result.tool_requests().next().is_none());
+    let [completed, unfinished] = &result.partial[..] else {
+        panic!("expected two recoverable items");
+    };
+    assert_eq!((completed.index, completed.complete), (3, true));
+    assert_eq!((unfinished.index, unfinished.complete), (5, false));
+    assert!(matches!(
+        &unfinished.content[..],
+        [AssistantContent::ToolCall { arguments, call_id, name, .. }]
+            if arguments == r#"{"key":"# && call_id.is_empty() && name.is_empty()
+    ));
+}
+
+#[test]
+fn stream_observer_rejection_does_not_poll_for_another_event() {
+    let events = [
+        start(),
+        tool(1, "lookup"),
+        arguments(1, "{}"),
+        StreamEvent::ItemEnd { index: 1 },
+    ];
+    let source = RecordedEvents(events.into_iter().map(Ok).chain(std::iter::from_fn(|| {
+        panic!("polled after observer rejected the item")
+    })));
+    let (agent, request) = scripted(ModelOutput::Stream(Box::pin(source)));
+    let result = block_on(agent.step_with_observer(&request, |update| match update {
+        StepUpdate::Event {
+            completed_item: Some(_),
+            ..
+        } => Err("observer rejected item"),
+        _ => Ok(()),
+    }));
+    assert_eq!(
+        result.outcome,
+        Err(StepRunError::Observer("observer rejected item"))
+    );
+    assert_eq!(
+        result.events.last(),
+        Some(&StreamEvent::ItemEnd { index: 1 })
+    );
+    assert!(matches!(
+        &result.partial[..],
+        [PartialItem {
+            index: 1,
+            complete: true,
+            ..
+        }]
+    ));
+    assert!(result.tool_requests().next().is_none());
+}
+
+#[test]
+fn abort_recovers_open_content_after_a_pending_poll_is_dropped() {
+    struct PendingAfter<I>(I);
+
+    impl<I: Iterator<Item = StreamEvent> + Unpin> Stream for PendingAfter<I> {
+        type Item = Result<StreamEvent, &'static str>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match self.0.next() {
+                Some(event) => Poll::Ready(Some(Ok(event))),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    let events = [
+        start(),
+        item(4, StreamItem::Text),
+        StreamEvent::Delta {
+            index: 4,
+            delta: StreamDelta::Text {
+                text: "unfinished".into(),
+            },
+        },
+    ];
+    let mut events = events.into_iter();
+    let mut pending = false;
+    let source = PendingAfter(std::iter::from_fn(move || {
+        if let Some(event) = events.next() {
+            return Some(event);
+        }
+        assert!(!pending, "polled the source again during abort");
+        pending = true;
+        None
+    }));
+    let (agent, request) = scripted(ModelOutput::Stream(Box::pin(source)));
+    let result = block_on(async {
+        let mut step = agent.start_step(&request).await;
+        for _ in 0..3 {
+            assert!(step.next_update().await.is_some());
+        }
+        {
+            let mut next = pin!(step.next_update());
+            assert!(
+                next.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        step.abort()
+    });
+    assert_eq!(result.outcome, Err(StepRunError::Cancelled));
+    let [
+        PartialItem {
+            index: 4,
+            complete: false,
+            content,
+        },
+    ] = &result.partial[..]
+    else {
+        panic!("expected one unfinished item");
+    };
+    assert!(matches!(
+        &content[..],
+        [AssistantContent::Text { text, .. }] if text == "unfinished"
+    ));
+}
+
+#[test]
+fn a_plain_response_is_observed_without_synthetic_events_and_can_be_rejected() {
+    let response = Response {
+        version: Version::V1,
+        id: "plain".into(),
+        provider_id: None,
+        created_at: Timestamp {
+            observed_at: 1,
+            provider_created_at: None,
+        },
+        model: "requested".into(),
+        content: vec![AssistantContent::Text {
+            id: "text".into(),
+            provider_id: None,
+            text: "hello".into(),
+            cache_control: None,
+        }],
+        stop_reason: StopReason::EndTurn,
+        usage: None,
+    };
+    let (agent, request) = scripted(ModelOutput::Response(response.clone()));
+    let result = block_on(agent.step_with_observer(&request, |update| {
+        assert_eq!(update, StepUpdate::Response(&response));
+        Err("cannot record response")
+    }));
+    assert_eq!(
+        result.outcome,
+        Err(StepRunError::Observer("cannot record response"))
+    );
+    assert!(result.events.is_empty());
+    assert_eq!(
+        result.partial,
+        [PartialItem {
+            index: 0,
+            content: response.content.clone(),
+            complete: true
+        }]
+    );
+    let (agent, request) = scripted(ModelOutput::Response(response.clone()));
+    let result = block_on(agent.step_with_events(&request, |_| panic!("synthetic stream event")));
+    assert_eq!(result.outcome, Ok(response));
+}
+
+#[test]
+fn legacy_observer_still_receives_raw_events_after_an_assembly_error() {
+    let events = [start(), arguments(3, "{}"), item(3, StreamItem::Text)];
+    let input = events
+        .clone()
+        .into_iter()
+        .map(Ok)
+        .chain([Err("transport dropped")]);
+    let mut observed = Vec::new();
+    let result = run_stream(input.collect(), |event| observed.push(event.clone()));
+    assert_eq!(observed, events);
+    assert_eq!(result.outcome, Err(StepError::Model("transport dropped")));
+}
+
+#[test]
+fn an_event_after_stop_cannot_be_observed_or_overwrite_the_accepted_prefix() {
+    let accepted = [
+        start(),
+        item(1, StreamItem::Text),
+        StreamEvent::ItemEnd { index: 1 },
+        StreamEvent::Stop {
+            stop_reason: StopReason::EndTurn,
+            usage: None,
+        },
+    ];
+    let source = RecordedEvents(
+        accepted
+            .clone()
+            .into_iter()
+            .chain([item(2, StreamItem::Text)])
+            .map(Ok)
+            .chain(std::iter::from_fn(|| panic!("polled after invalid event"))),
+    );
+    let (agent, request) = scripted(ModelOutput::Stream(Box::pin(source)));
+    let mut observed = Vec::new();
+    let result = block_on(agent.step_with_observer(&request, |update| {
+        if let StepUpdate::Event { event, .. } = update {
+            observed.push(event.clone());
+        }
+        Ok::<_, Infallible>(())
+    }));
+    assert_eq!(observed, accepted);
+    assert!(matches!(
+        result.outcome,
+        Err(StepRunError::Step(StepError::Stream(Error::Decode(error))))
+            if error.path == "/events/4"
+    ));
+    assert!(matches!(
+        &result.partial[..],
+        [PartialItem {
+            index: 1,
+            complete: true,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn incremental_stop_does_not_turn_a_late_source_error_into_success() {
+    let events = [
+        Ok(start()),
+        Ok(tool(0, "lookup")),
+        Ok(arguments(0, "{}")),
+        Ok(StreamEvent::ItemEnd { index: 0 }),
+        Ok(StreamEvent::Stop {
+            stop_reason: StopReason::ToolUse,
+            usage: None,
+        }),
+        Err("transport dropped"),
+    ];
+    let (agent, request) = scripted(ModelOutput::Stream(Box::pin(RecordedEvents(
+        events.into_iter(),
+    ))));
+    let result = block_on(async { agent.start_step(&request).await.finish().await });
+    assert_eq!(
+        result.outcome,
+        Err(StepRunError::Step(StepError::Model("transport dropped")))
+    );
+    assert!(result.tool_requests().next().is_none());
+    assert!(matches!(
+        &result.partial[..],
+        [PartialItem {
+            index: 0,
+            complete: true,
+            ..
+        }]
     ));
 }
