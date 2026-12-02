@@ -1,4 +1,3 @@
-mod capability;
 mod stream;
 mod transcript;
 
@@ -9,7 +8,6 @@ use relay_protocol::{
     AssistantContent, ConversionLoss, Error, Request, Response, StopReason, StreamEvent,
 };
 
-pub use capability::{Skill, SkillSource, ToolSource};
 pub use transcript::{Compaction, Transcript, TranscriptEntry};
 
 pub trait Model {

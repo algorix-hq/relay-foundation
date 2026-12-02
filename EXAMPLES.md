@@ -1382,7 +1382,7 @@ An application supplies `Model`, builds the protocol `Request` (including the mo
 
 The injected model returns a plain `Response` or a stream of `StreamEvent`s. With `step_with_events`, the application can display each event as it arrives. The step retains all observed events, even on failure. It releases tool requests only after a complete response with a normal end-turn, tool-use, or stop-sequence reason, nonblank tool metadata, and complete JSON-object arguments. Argument text remains byte-for-byte unchanged. Stream stops need a clean end of input; a late stream error still fails the step.
 
-The application can discover local or MCP-backed definitions through `ToolSource` and list and load skills explicitly through `SkillSource`. It chooses how to map those definitions and loaded text into the request. MCP connections and execution live in the application.
+The application supplies instructions in `Request.messages` and tool definitions in `Request.tools`. It owns discovery and executes the tool calls returned by the step.
 
 `Transcript` is an application-owned append-only log of protocol messages, step outcomes, and compaction records. `Compaction::entries` refers to zero-based positions in that log (end exclusive). Appending a compaction leaves the original entries available; the application decides where to apply its replacement messages and builds each new model request itself.
 

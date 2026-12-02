@@ -3,49 +3,13 @@ use std::convert::Infallible;
 use futures_core::future::BoxFuture;
 use futures_executor::block_on;
 use relay_harness::{
-    Agent, Compaction, Model, ModelOutput, ModelReply, Skill, SkillSource, ToolSource, Transcript,
-    TranscriptEntry,
+    Agent, Compaction, Model, ModelOutput, ModelReply, Transcript, TranscriptEntry,
 };
 use relay_protocol::{
     AssistantContent, Message, Request, Response, StopReason, TextPart, Timestamp, Tool,
     ToolConfig, ToolResultContent, UserContent, Version,
 };
 use serde_json::json;
-
-struct Capabilities;
-
-impl ToolSource for Capabilities {
-    type Error = Infallible;
-
-    fn tools(&self) -> BoxFuture<'_, Result<Vec<Tool>, Self::Error>> {
-        Box::pin(async {
-            Ok(vec![Tool::Function {
-                name: "lookup".into(),
-                description: Some("Find a city".into()),
-                parameters: json!({"type": "object", "properties": {}}),
-                strict: None,
-                cache_control: None,
-            }])
-        })
-    }
-}
-
-impl SkillSource for Capabilities {
-    type Error = Infallible;
-
-    fn skills(&self) -> BoxFuture<'_, Result<Vec<Skill>, Self::Error>> {
-        Box::pin(async {
-            Ok(vec![Skill {
-                name: "cities".into(),
-                description: "How to look up a city".into(),
-            }])
-        })
-    }
-
-    fn load<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<String>, Self::Error>> {
-        Box::pin(async move { Ok((name == "cities").then(|| "Use the lookup tool.".into())) })
-    }
-}
 
 struct CityModel;
 
@@ -117,11 +81,8 @@ fn assistant_text(value: &str) -> AssistantContent {
     }
 }
 
-async fn run_application() -> Result<(), Infallible> {
+async fn run_application() {
     let agent = Agent::new(CityModel);
-    let capabilities = Capabilities;
-    let skills = capabilities.skills().await?;
-    let instructions = capabilities.load(&skills[0].name).await?.expect("skill");
     let mut history = Transcript::default();
     let user = Message::User {
         content: vec![UserContent::Text(text("What city is in our records?"))],
@@ -133,12 +94,18 @@ async fn run_application() -> Result<(), Infallible> {
         model: "city-model".into(),
         messages: vec![
             Message::System {
-                content: vec![text(&instructions)],
+                content: vec![text("Use the lookup tool.")],
             },
             user,
         ],
         tools: Some(ToolConfig {
-            definitions: capabilities.tools().await?,
+            definitions: vec![Tool::Function {
+                name: "lookup".into(),
+                description: Some("Find a city".into()),
+                parameters: json!({"type": "object", "properties": {}}),
+                strict: None,
+                cache_control: None,
+            }],
             choice: None,
             parallel: None,
         }),
@@ -191,9 +158,8 @@ async fn run_application() -> Result<(), Infallible> {
             if content == &[UserContent::Text(text("What city is in our records?"))]
     ));
     println!("Seoul");
-    Ok(())
 }
 
 fn main() {
-    block_on(run_application()).expect("in-memory application");
+    block_on(run_application());
 }
