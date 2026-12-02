@@ -30,7 +30,7 @@ client frames ◀ Transcoder (adapter.open_stream + client stream encoder) ◀ p
 These come from the library's design. Code that breaks them usually compiles but behaves wrong.
 
 1. **Pin a commit with `rev`.** Depend through git with `rev = "<commit>"`. Never use a branch, a tag, or crates.io. All `relay-*` crates must use the same `rev`. See `references/dependency.md`.
-2. **Only the adapter classifies provider errors.** Never inspect a provider body yourself to decide whether it is an error, and never map HTTP status codes to error categories in consumer code. Pass status, headers, and body to `parse_response`, `open_stream` / `RejectedResponse::classify`, or `parse_models`. Bridges have no provider error variant by design.
+2. **Only the adapter classifies provider errors.** Pass status, headers, and body to `parse_response`, `open_stream` / `RejectedResponse::classify`, or `parse_models`. Use `ProviderError.retry` for provider retry advice. Bridges have no provider error variant by design.
 3. **Conversion is strict by default.** Anything the target format cannot express returns `ConversionError` (`Unrepresentable`, `Invalid`, or `Unsupported`). Do not pre-strip fields to make conversion succeed. If dropping is acceptable, allow it explicitly with `LossScope` and log or return every `ConversionLoss` you get back. See `references/errors.md`.
 4. **Keep the decoded client `Request`.** `encode_response` and the stream encoder need the same `Request` the client bridge decoded at ingress.
 5. **Relay never synthesizes completion.** A stream that fails ends with an error, not a fake `Stop`. On transport failure or client cancellation, drop the stream or transcoder without calling `finish`. Call `finish` only at a normal end of the provider body.

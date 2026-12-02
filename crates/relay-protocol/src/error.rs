@@ -198,8 +198,7 @@ pub struct ProviderError {
     pub http_status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub retry_after: Option<RetryAfter>,
+    pub retry: RetryAdvice,
 }
 
 impl fmt::Display for ProviderError {
@@ -224,6 +223,17 @@ pub enum ProviderErrorCategory {
     ContextLengthExceeded,
     ServerError,
     Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RetryAdvice {
+    #[serde(deserialize_with = "crate::deserialize_empty_variant")]
+    DoNotRetry,
+    Retry {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        after: Option<RetryAfter>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

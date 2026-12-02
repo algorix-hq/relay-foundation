@@ -15,7 +15,7 @@ The adapters under `relay_adapter::providers` cover the providers relay-foundati
 use std::sync::Arc;
 use relay_adapter::{BaseAdapter, Headers};
 use relay_bridge::ChatCompletionsBridge;
-use relay_protocol::{ProviderError, ProviderErrorCategory};
+use relay_protocol::{ProviderError, ProviderErrorCategory, RetryAdvice};
 use serde_json::Value;
 
 fn classify(
@@ -27,7 +27,7 @@ fn classify(
         code: payload["code"].as_str().map(str::to_owned),
         http_status,
         request_id: headers.get("x-request-id").map(str::to_owned),
-        retry_after: None,
+        retry: RetryAdvice::DoNotRetry,
     }
 }
 
@@ -72,7 +72,7 @@ Do not implement `AdapterExt`. It has a blanket implementation that supplies `bu
 Responsibilities:
 
 - `assemble_request`: URL, auth, and headers around the bridge's JSON body. No network call. Return `ConfigurationError` for missing setup such as an empty token. Keep secrets out of error messages.
-- `check_response`: the only place provider HTTP failures are recognized, including error payloads inside 2xx responses. Do not depend on `Content-Type`. Keep `code`, `request_id`, and `retry_after` when present. If it returns `Ok` for a non-2xx status, the blanket implementation still reports `Provider(Unknown)`.
+- `check_response`: the only place provider HTTP failures are recognized, including error payloads inside 2xx responses. Do not depend on `Content-Type`. Keep `code` and `request_id` when present, and supply `retry` advice with the upstream delay if retry is advised. If it returns `Ok` for a non-2xx status, the blanket implementation reports `Provider(Unknown)` with `DoNotRetry`.
 - `frame_decoder`: split the provider's stream bytes into `Frame`s and turn provider error frames into `FrameItem::Error`, with `http_status: None`. Classify the error payload, not the 200 status. Malformed framing returns `DecodeError`. For SSE providers, wrap `relay_adapter::SseDecoder` (`new`, `push(bytes, &mut Vec<Frame>)`, `finish`) and inspect each frame for error events.
 
 ## `SseDecoder` behavior
@@ -89,7 +89,7 @@ It does not interpret `data`. `[DONE]` sentinels arrive as ordinary frames for t
 
 ## How built-ins classify, for reference
 
-Built-in adapters look for an error payload in any of these shapes, in a 2xx or non-2xx body, and in each stream frame: `{"type":"error","error":{...}}`, `{"error":{...}}` with a non-null `error`, `{"type":"response.failed","response":{"error":{...}}}`, and `{"status":"failed","error":{...}}`. They map the provider's documented `type` or `code` first and fall back to the HTTP status (401 → `Authentication`, 403 → `PermissionDenied`, 429 → `RateLimited`, 5xx → `ServerError`, anything else including mid-stream errors without a status → `Unknown`). `Retry-After` is read as seconds or an HTTP date; when only `retry-after-ms` is present it is rounded up to whole seconds. They never match message text. Copy this approach for a custom provider; the classification module itself is private.
+Built-in adapters look for an error payload in any of these shapes, in a 2xx or non-2xx body, and in each stream frame: `{"type":"error","error":{...}}`, `{"error":{...}}` with a non-null `error`, `{"type":"response.failed","response":{"error":{...}}}`, and `{"status":"failed","error":{...}}`. They map the provider's documented `type` or `code` first and fall back to the HTTP status (401 → `Authentication`, 403 → `PermissionDenied`, 429 → `RateLimited`, 5xx → `ServerError`, anything else including mid-stream errors without a status → `Unknown`). They advise retry for `RateLimited`, `Overloaded`, and `ServerError`; a wait header alone does not make a failure retryable. For advised retries, `Retry-After` is read as seconds or an HTTP date; when only `retry-after-ms` is present it is rounded up to whole seconds. They never match message text. Copy this approach for a custom provider; the classification module itself is private.
 
 ## Skeleton
 
@@ -97,7 +97,7 @@ Built-in adapters look for an error payload in any of these shapes, in a 2xx or 
 use std::sync::Arc;
 use relay_adapter::{Adapter, Conversion, FrameDecoder, FrameItem, Headers, Method, ProviderRequest, SseDecoder};
 use relay_bridge::{Bridge, ConversionOptions, Frame};
-use relay_protocol::{ConfigurationError, DecodeError, ProviderError, ProviderErrorCategory, RetryAfter};
+use relay_protocol::{ConfigurationError, DecodeError, ProviderError, ProviderErrorCategory, RetryAdvice, RetryAfter};
 use serde_json::Value;
 
 pub struct KiroAdapter {
@@ -154,17 +154,22 @@ fn kiro_error(payload: &Value, status: Option<u16>, headers: &Headers) -> Provid
         (_, Some(s)) if s >= 500 => ProviderErrorCategory::ServerError,
         _ => ProviderErrorCategory::Unknown,
     };
-    let retry_after = headers.get("retry-after").map(|v| match v.parse::<u64>() {
-        Ok(seconds) => RetryAfter::Seconds { seconds },
-        Err(_) => RetryAfter::HttpDate { date: v.to_owned() },
-    });
+    let retry = match category {
+        ProviderErrorCategory::RateLimited | ProviderErrorCategory::ServerError => RetryAdvice::Retry {
+            after: headers.get("retry-after").map(|v| match v.parse::<u64>() {
+                Ok(seconds) => RetryAfter::Seconds { seconds },
+                Err(_) => RetryAfter::HttpDate { date: v.to_owned() },
+            }),
+        },
+        _ => RetryAdvice::DoNotRetry,
+    };
     ProviderError {
         category,
         message: payload["error"]["message"].as_str().unwrap_or("provider request failed").into(),
         code,
         http_status: status,
         request_id: headers.get("x-request-id").map(str::to_owned),
-        retry_after,
+        retry,
     }
 }
 

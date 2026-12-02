@@ -1,5 +1,5 @@
 use relay_bridge::Frame;
-use relay_protocol::{Error, ProviderErrorCategory as Category, RetryAfter};
+use relay_protocol::{Error, ProviderErrorCategory as Category, RetryAdvice, RetryAfter};
 use serde_json::{Value, json};
 
 use crate::{EncodedError, ErrorEncoder, Headers, Stage};
@@ -53,7 +53,10 @@ impl Format {
     fn encode(self, error: &Error, stage: Stage) -> EncodedError {
         let mut headers = Headers(vec![("content-type".into(), "application/json".into())]);
         if let Error::Provider(provider) = error {
-            if let Some(retry_after) = &provider.retry_after {
+            if let RetryAdvice::Retry {
+                after: Some(retry_after),
+            } = &provider.retry
+            {
                 let value = match retry_after {
                     RetryAfter::Seconds { seconds } => seconds.to_string(),
                     RetryAfter::HttpDate { date } => date.clone(),

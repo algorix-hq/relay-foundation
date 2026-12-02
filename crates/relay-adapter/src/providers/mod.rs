@@ -4,7 +4,8 @@ pub mod openai;
 pub mod openai_compatible;
 
 use relay_protocol::{
-    ConfigurationError, DecodeError, ProviderError, ProviderErrorCategory as Category, RetryAfter,
+    ConfigurationError, DecodeError, ProviderError, ProviderErrorCategory as Category, RetryAdvice,
+    RetryAfter,
 };
 use serde_json::Value;
 
@@ -55,8 +56,24 @@ fn provider_error(
     request_id: Option<&str>,
     headers: &Headers,
 ) -> ProviderError {
+    let category = category.unwrap_or_else(|| status_category(http_status));
+    let retry = match category {
+        Category::RateLimited | Category::Overloaded | Category::ServerError => {
+            RetryAdvice::Retry {
+                after: retry_after(headers),
+            }
+        }
+        Category::Authentication
+        | Category::PermissionDenied
+        | Category::InsufficientQuota
+        | Category::InvalidRequest
+        | Category::UnsupportedFeature
+        | Category::ModelNotFound
+        | Category::ContextLengthExceeded
+        | Category::Unknown => RetryAdvice::DoNotRetry,
+    };
     ProviderError {
-        category: category.unwrap_or_else(|| status_category(http_status)),
+        category,
         message: payload["message"]
             .as_str()
             .unwrap_or("provider returned an error")
@@ -64,7 +81,7 @@ fn provider_error(
         code: code.map(str::to_owned),
         http_status,
         request_id: request_id.map(str::to_owned),
-        retry_after: retry_after(headers),
+        retry,
     }
 }
 

@@ -1,7 +1,8 @@
 use relay_adapter::{ChatCompletionsErrors, ErrorEncoder, MessagesErrors, ResponsesErrors, Stage};
 use relay_protocol::{
     ConfigurationError, ConversionError, ConversionErrorKind, DecodeError, Error, IncompleteStream,
-    ProviderError, ProviderErrorCategory as Category, RetryAfter, UnsupportedOperation,
+    ProviderError, ProviderErrorCategory as Category, RetryAdvice, RetryAfter,
+    UnsupportedOperation,
 };
 use serde_json::{Value, json};
 
@@ -12,7 +13,9 @@ fn provider(category: Category, http_status: Option<u16>) -> Error {
         message: "upstream failure".into(),
         code: Some("foreign-private-code".into()),
         request_id: Some("upstream-id".into()),
-        retry_after: Some(RetryAfter::Seconds { seconds: 7 }),
+        retry: RetryAdvice::Retry {
+            after: Some(RetryAfter::Seconds { seconds: 7 }),
+        },
     }
     .into()
 }
@@ -250,13 +253,30 @@ fn retry_dates_are_forwarded_verbatim_in_the_neutral_diagnostics_headers() {
         let Error::Provider(provider) = &mut error else {
             unreachable!()
         };
-        provider.retry_after = Some(RetryAfter::HttpDate {
-            date: "Wed, 11 Nov 2026 12:00:00 GMT".into(),
-        });
+        provider.retry = RetryAdvice::Retry {
+            after: Some(RetryAfter::HttpDate {
+                date: "Wed, 11 Nov 2026 12:00:00 GMT".into(),
+            }),
+        };
         let encoded = encoder.encode_error(&error, Stage::Response);
         assert_eq!(
             encoded.headers.get("retry-after"),
             Some("Wed, 11 Nov 2026 12:00:00 GMT")
         );
+    }
+}
+
+#[test]
+fn retry_after_is_absent_without_an_advised_delay() {
+    for (_, encoder) in encoders() {
+        for retry in [RetryAdvice::DoNotRetry, RetryAdvice::Retry { after: None }] {
+            let mut error = provider(Category::RateLimited, Some(429));
+            let Error::Provider(provider) = &mut error else {
+                unreachable!()
+            };
+            provider.retry = retry;
+            let encoded = encoder.encode_error(&error, Stage::Response);
+            assert_eq!(encoded.headers.get("retry-after"), None);
+        }
     }
 }

@@ -20,8 +20,13 @@ pub struct ProviderError {
     pub code: Option<String>,
     pub http_status: Option<u16>,        // None for mid-stream errors
     pub request_id: Option<String>,
-    pub retry_after: Option<RetryAfter>, // Seconds { seconds } | HttpDate { date }
+    pub retry: RetryAdvice,
 }
+pub enum RetryAdvice {
+    DoNotRetry,
+    Retry { after: Option<RetryAfter> },
+}
+pub enum RetryAfter { Seconds { seconds: u64 }, HttpDate { date: String } }
 pub enum ProviderErrorCategory {
     Authentication, PermissionDenied, InsufficientQuota, RateLimited, Overloaded, InvalidRequest,
     UnsupportedFeature, ModelNotFound, ContextLengthExceeded, ServerError, Unknown,
@@ -29,7 +34,9 @@ pub enum ProviderErrorCategory {
 pub struct ConversionError { pub kind: ConversionErrorKind, pub path: String, pub message: String }
 ```
 
-Consumers decide retry policy from `category` and `retry_after`. Do not re-classify by parsing `message` or the raw body.
+Use the adapter's `retry` advice when deciding whether to retry a provider failure. `Retry { after: None }` is retry advice with no specified delay. The consumer still owns retry limits, backoff, and whether a specific request can be replayed. `category` remains useful for diagnostics and client-format error mapping.
+
+Serialized provider errors require `retry`: `{"type":"do_not_retry"}`, `{"type":"retry"}`, or `{"type":"retry","after":{...}}`. The previous `retry_after` field is rejected.
 
 ## Answering the client
 
@@ -64,7 +71,7 @@ Built-in mappings, from the library's own table:
 
 Transport errors and cancellation are not `relay_protocol::Error`. Map them to your own client response (often 502 or a closed connection).
 
-Built-in encoders return the upstream request ID as `x-relay-upstream-request-id`, not as the client format's own request-ID header. They copy `retry_after` to a `retry-after` header and always set `content-type: application/json`.
+Built-in encoders return the upstream request ID as `x-relay-upstream-request-id`, not as the client format's own request-ID header. They emit `retry-after` only for `Retry` with a specified delay and always set `content-type: application/json`.
 
 Status codes chosen by the built-in encoders (all three formats unless noted):
 

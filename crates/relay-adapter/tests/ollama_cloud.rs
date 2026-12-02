@@ -6,8 +6,8 @@ use relay_adapter::providers::{
 use relay_adapter::{Adapter, AdapterExt, Headers, Method};
 use relay_bridge::ReasoningField;
 use relay_protocol::{
-    AssistantContent, Error, ProviderErrorCategory as Category, Request, StopReason, StreamDelta,
-    StreamEvent,
+    AssistantContent, Error, ProviderErrorCategory as Category, Request, RetryAdvice, StopReason,
+    StreamDelta, StreamEvent,
 };
 use serde_json::{Value, json};
 
@@ -158,6 +158,21 @@ fn recorded_errors_classify_model_not_found_but_not_unknown_paths() {
         assert_eq!(error.http_status, Some(status), "{name}");
         assert_eq!(error.request_id.as_deref(), headers.get("x-request-id"));
     }
+}
+
+#[test]
+fn model_not_found_override_does_not_inherit_openai_retry_advice() {
+    let error = OllamaCloudAdapter::new("key")
+        .check_response(
+            404,
+            &Headers(vec![("retry-after".into(), "7".into())]),
+            br#"{"error":{"type":"not_found_error","code":"server_error","message":"gone"}}"#,
+        )
+        .expect_err("model not found");
+    assert_eq!(
+        (error.category, error.retry),
+        (Category::ModelNotFound, RetryAdvice::DoNotRetry)
+    );
 }
 
 #[test]

@@ -10,7 +10,7 @@ use relay_bridge::{
 };
 use relay_protocol::{
     AssistantContent, ConfigurationError, ConversionErrorKind, DecodeError, Delivery, Error,
-    Message, ProviderError, ProviderErrorCategory, StreamEvent,
+    Message, ProviderError, ProviderErrorCategory, RetryAdvice, StreamEvent,
 };
 use serde_json::{Value, json};
 
@@ -147,7 +147,7 @@ fn provider_error(payload: &Value, http_status: Option<u16>) -> ProviderError {
         code: payload["error"]["type"].as_str().map(str::to_owned),
         http_status,
         request_id: None,
-        retry_after: None,
+        retry: RetryAdvice::DoNotRetry,
     }
 }
 

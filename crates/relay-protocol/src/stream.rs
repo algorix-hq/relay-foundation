@@ -1,4 +1,4 @@
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{StopReason, Timestamp, Usage};
@@ -69,7 +69,7 @@ pub enum MetadataScope {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StreamItem {
-    #[serde(deserialize_with = "deserialize_empty_item")]
+    #[serde(deserialize_with = "crate::deserialize_empty_variant")]
     Text,
     ToolCall {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,23 +77,13 @@ pub enum StreamItem {
         #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
-    #[serde(deserialize_with = "deserialize_empty_item")]
+    #[serde(deserialize_with = "crate::deserialize_empty_variant")]
     Reasoning,
     /// Unrecognized provider output preserved so already-generated output is not lost.
     /// It has no neutral meaning and cannot be encoded into a request;
     /// bridges reject it as unrepresentable.
-    #[serde(deserialize_with = "deserialize_empty_item")]
+    #[serde(deserialize_with = "crate::deserialize_empty_variant")]
     Unknown,
-}
-
-fn deserialize_empty_item<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
-    // Serde ignores extra fields on internally tagged unit variants.
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct EmptyItem {}
-
-    EmptyItem::deserialize(deserializer)?;
-    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

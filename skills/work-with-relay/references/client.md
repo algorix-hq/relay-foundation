@@ -93,8 +93,8 @@ use relay_protocol::Error;
 match client.generate(&request).await {
     Ok(generated) => println!("{:?}", generated.response.stop_reason),
     Err(ClientError::Protocol(Error::Provider(error))) => {
-        eprintln!("{:?}, status {:?}, retry after {:?}",
-            error.category, error.http_status, error.retry_after);
+        eprintln!("{:?}, status {:?}, retry advice {:?}",
+            error.category, error.http_status, error.retry);
     }
     Err(ClientError::Protocol(error)) => eprintln!("relay: {error}"),
     Err(ClientError::Transport(error)) => eprintln!("transport: {error}"),
@@ -105,4 +105,4 @@ match client.generate(&request).await {
 
 ## Cancellation and retry ownership
 
-The client sends once. It has no retry, timeout, or fallback. The consumer owns these policies and transport-level settings. Drop a pending operation future or `EventStream` to cancel; do not call `finish` on cancellation or transport failure. Cancellation does not synthesize an error or completion. Retrying after events have been delivered requires an explicit consumer policy for that partial output.
+The client sends once. It has no retry, timeout, or fallback. The consumer owns these policies and transport-level settings and can use `ProviderError.retry` for the adapter's advice. Drop a pending operation future or `EventStream` to cancel; do not call `finish` on cancellation or transport failure. Cancellation does not synthesize an error or completion. Retrying after events have been delivered requires an explicit consumer policy for that partial output.

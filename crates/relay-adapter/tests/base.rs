@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use relay_adapter::{AdapterExt, BaseAdapter, Classify, Headers, Method};
 use relay_bridge::{Bridge, ChatCompletionsBridge};
-use relay_protocol::{Error, ProviderError, ProviderErrorCategory};
+use relay_protocol::{Error, ProviderError, ProviderErrorCategory, RetryAdvice};
 use serde_json::{Value, json};
 
 #[test]
@@ -19,7 +19,7 @@ fn shared_base_assembles_requests_and_classifies_http_and_stream_failures() {
             code: envelope["marker"].as_str().map(str::to_owned),
             http_status,
             request_id: headers.get("x-request-id").map(str::to_owned),
-            retry_after: None,
+            retry: RetryAdvice::DoNotRetry,
         }
     }
 
@@ -63,7 +63,7 @@ fn shared_base_assembles_requests_and_classifies_http_and_stream_failures() {
             code: Some("http-envelope".into()),
             http_status: Some(418),
             request_id: Some("custom-request".into()),
-            retry_after: None,
+            retry: RetryAdvice::DoNotRetry,
         })
     );
 
@@ -78,7 +78,7 @@ fn shared_base_assembles_requests_and_classifies_http_and_stream_failures() {
             code: Some("stream-envelope".into()),
             http_status: None,
             request_id: Some("custom-request".into()),
-            retry_after: None,
+            retry: RetryAdvice::DoNotRetry,
         }))]
     );
 }

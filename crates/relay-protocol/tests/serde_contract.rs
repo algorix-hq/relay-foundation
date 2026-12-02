@@ -1,8 +1,8 @@
 use relay_protocol::{
     AssistantContent, CacheControl, ConfigurationError, ConversionError, ConversionErrorKind,
     DecodeError, Error, IncompleteStream, Message, MetadataScope, ProviderError,
-    ProviderErrorCategory, ReasoningEffort, Request, Response, ResponseFormat, RetryAfter,
-    ServiceTier, StopReason, StreamEvent, StreamItem, ToolChoice, UnsupportedOperation,
+    ProviderErrorCategory, ReasoningEffort, Request, Response, ResponseFormat, RetryAdvice,
+    RetryAfter, ServiceTier, StopReason, StreamEvent, StreamItem, ToolChoice, UnsupportedOperation,
     UserContent,
 };
 use serde_json::{Value, json};
@@ -372,14 +372,17 @@ fn stop_without_usage_does_not_promote_provisional_usage() {
 #[test]
 fn diagnostics_preserve_provider_headers_and_conversion_locations() {
     let wire = json!({"category": "rate_limited", "message": "Slow down", "code": "quota_rate",
-        "http_status": 429, "request_id": "req_1", "retry_after": {"type": "http_date", "date": "unparsed-date"}});
+        "http_status": 429, "request_id": "req_1",
+        "retry": {"type": "retry", "after": {"type": "http_date", "date": "unparsed-date"}}});
     let error: ProviderError = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(error.category, ProviderErrorCategory::RateLimited);
     assert_eq!(
-        error.retry_after,
-        Some(RetryAfter::HttpDate {
-            date: "unparsed-date".into()
-        })
+        error.retry,
+        RetryAdvice::Retry {
+            after: Some(RetryAfter::HttpDate {
+                date: "unparsed-date".into()
+            })
+        }
     );
     assert_eq!(serde_json::to_value(error).unwrap(), wire);
     let error: ConversionError = serde_json::from_value(json!({
@@ -393,6 +396,52 @@ fn diagnostics_preserve_provider_headers_and_conversion_locations() {
 }
 
 #[test]
+fn provider_retry_advice_distinguishes_no_retry_from_an_unspecified_delay() {
+    for (retry, value) in [
+        (RetryAdvice::DoNotRetry, json!({"type": "do_not_retry"})),
+        (RetryAdvice::Retry { after: None }, json!({"type": "retry"})),
+        (
+            RetryAdvice::Retry {
+                after: Some(RetryAfter::Seconds { seconds: 3 }),
+            },
+            json!({"type": "retry", "after": {"type": "seconds", "seconds": 3}}),
+        ),
+    ] {
+        let wire = json!({"category": "unknown", "message": "failure", "retry": value});
+        let error: ProviderError = serde_json::from_value(wire.clone()).expect("provider error");
+        assert_eq!(error.retry, retry);
+        assert_eq!(serde_json::to_value(error).expect("wire"), wire);
+    }
+}
+
+#[test]
+fn provider_retry_advice_rejects_missing_legacy_and_invalid_fields() {
+    for fields in [
+        json!({}),
+        json!({"retry_after": {"type": "seconds", "seconds": 3}}),
+        json!({"retry": {"type": "do_not_retry"}, "retry_after": {"type": "seconds", "seconds": 3}}),
+        json!({"retry": {"type": "do_not_retry", "after": {"type": "seconds", "seconds": 3}}}),
+        json!({"retry": {"type": "retry", "extra": false}}),
+        json!({"retry": {"type": "retry", "after": {"type": "seconds", "seconds": 3, "extra": false}}}),
+        json!({"retry": {"type": "unknown"}}),
+    ] {
+        let mut wire = json!({"category": "unknown", "message": "failure"});
+        wire.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        assert!(
+            serde_json::from_value::<ProviderError>(wire.clone()).is_err(),
+            "{wire}"
+        );
+        wire["type"] = json!("provider");
+        assert!(
+            serde_json::from_value::<Error>(wire.clone()).is_err(),
+            "{wire}"
+        );
+    }
+}
+
+#[test]
 fn relay_failures_preserve_tagged_causes_and_reject_unknown_fields() {
     let cases: [(Error, Value, &str); 6] = [
         (
@@ -402,10 +451,10 @@ fn relay_failures_preserve_tagged_causes_and_reject_unknown_fields() {
                 code: None,
                 http_status: Some(500),
                 request_id: None,
-                retry_after: None,
+                retry: RetryAdvice::DoNotRetry,
             }
             .into(),
-            json!({"type": "provider", "category": "unknown", "message": "declared failure", "http_status": 500}),
+            json!({"type": "provider", "category": "unknown", "message": "declared failure", "http_status": 500, "retry": {"type": "do_not_retry"}}),
             "declared failure",
         ),
         (

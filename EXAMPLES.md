@@ -525,7 +525,7 @@ fn describe(error: &Error) -> String {
                 ProviderErrorCategory::ServerError => "server",
                 ProviderErrorCategory::Unknown => "unclassified",
             };
-            format!("{category}: {}, retry after: {:?}", error.message, error.retry_after)
+            format!("{category}: {}, retry advice: {:?}", error.message, error.retry)
         }
         Error::Conversion(error) => format!("conversion {}: {}", error.path, error),
         Error::Decode(error) => format!("decode {}: {}", error.path, error),
@@ -1013,7 +1013,7 @@ let next_cursor = page.next_cursor.as_deref();
 use std::sync::Arc;
 use relay_adapter::{BaseAdapter, Headers};
 use relay_bridge::ChatCompletionsBridge;
-use relay_protocol::{ProviderError, ProviderErrorCategory};
+use relay_protocol::{ProviderError, ProviderErrorCategory, RetryAdvice};
 use serde_json::Value;
 
 fn classify(
@@ -1028,7 +1028,8 @@ fn classify(
         category,
         message: payload["message"].as_str().unwrap_or("provider request failed").into(),
         code, http_status,
-        request_id: headers.get("x-request-id").map(str::to_owned), retry_after: None,
+        request_id: headers.get("x-request-id").map(str::to_owned),
+        retry: RetryAdvice::DoNotRetry,
     }
 }
 
@@ -1105,7 +1106,7 @@ impl Adapter for GatewayAdapter {
 }
 ```
 ```rust
-use relay_protocol::{ProviderError, ProviderErrorCategory, RetryAfter};
+use relay_protocol::{ProviderError, ProviderErrorCategory, RetryAdvice, RetryAfter};
 
 fn gateway_failure(payload: &Value, status: Option<u16>, headers: &Headers) -> ProviderError {
     let code = payload["code"].as_str().map(str::to_owned);
@@ -1115,17 +1116,20 @@ fn gateway_failure(payload: &Value, status: Option<u16>, headers: &Headers) -> P
         Some("bad_token") => ProviderErrorCategory::Authentication,
         _ => ProviderErrorCategory::Unknown,
     };
-    let retry_after = headers.get("retry-after").map(|value| {
-        match value.parse::<u64>() {
-            Ok(seconds) => RetryAfter::Seconds { seconds },
-            Err(_) => RetryAfter::HttpDate { date: value.to_owned() },
-        }
-    });
+    let retry = match category {
+        ProviderErrorCategory::Overloaded | ProviderErrorCategory::RateLimited => RetryAdvice::Retry {
+            after: headers.get("retry-after").map(|value| match value.parse::<u64>() {
+                Ok(seconds) => RetryAfter::Seconds { seconds },
+                Err(_) => RetryAfter::HttpDate { date: value.to_owned() },
+            }),
+        },
+        _ => RetryAdvice::DoNotRetry,
+    };
     ProviderError {
         category,
         message: payload["message"].as_str().unwrap_or("provider request failed").into(),
         code, http_status: status,
-        request_id: headers.get("request-id").map(str::to_owned), retry_after,
+        request_id: headers.get("request-id").map(str::to_owned), retry,
     }
 }
 ```
@@ -1329,15 +1333,14 @@ The result is `relay_adapter::ModelPage`. An adapter without discovery returns `
 
 ```rust
 use relay_client::ClientError;
-use relay_protocol::{Error, ProviderErrorCategory};
+use relay_protocol::{Error, RetryAdvice};
 
 match client.generate(&request).await {
     Ok(generated) => println!("{:?}", generated.response.stop_reason),
-    Err(ClientError::Protocol(Error::Provider(error)))
-        if error.category == ProviderErrorCategory::RateLimited =>
-    {
-        eprintln!("rate limited, retry after {:?}", error.retry_after);
-    }
+    Err(ClientError::Protocol(Error::Provider(error))) => match error.retry {
+        RetryAdvice::Retry { after } => eprintln!("provider advises retry, delay: {after:?}"),
+        RetryAdvice::DoNotRetry => eprintln!("provider failure: {error}"),
+    },
     Err(ClientError::Protocol(error)) => eprintln!("relay: {error}"),
     Err(ClientError::Transport(error)) => eprintln!("transport: {error}"),
 }

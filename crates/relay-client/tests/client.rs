@@ -18,7 +18,8 @@ use relay_adapter::{
 };
 use relay_client::{BoxError, Client, ClientError, EventStream, Transport, TransportResponse};
 use relay_protocol::{
-    Delivery, Error, Message, Request, StreamEvent, TextPart, UserContent, Version,
+    Delivery, Error, Message, Request, RetryAdvice, RetryAfter, StreamEvent, TextPart, UserContent,
+    Version,
 };
 use serde_json::{Value, json};
 
@@ -211,11 +212,15 @@ fn rejected_stream_returns_a_provider_error_before_events() {
     block_on(async {
         let bytes =
             br#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
-        let transport = Arc::new(FakeTransport::new(response(429, Headers::default(), bytes)));
+        let headers = Headers(vec![("retry-after".into(), "5".into())]);
+        let transport = Arc::new(FakeTransport::new(response(429, headers, bytes)));
         let client = Client::new(adapter(), transport);
         assert!(matches!(
             client.stream(&request()).await,
-            Err(ClientError::Protocol(Error::Provider(error))) if error.http_status == Some(429)
+            Err(ClientError::Protocol(Error::Provider(error)))
+                if error.http_status == Some(429) && error.retry == RetryAdvice::Retry {
+                    after: Some(RetryAfter::Seconds { seconds: 5 })
+                }
         ));
     });
 }

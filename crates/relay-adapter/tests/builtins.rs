@@ -7,7 +7,7 @@ use relay_adapter::{Adapter, AdapterExt, Headers, Method, ModelPage};
 use relay_bridge::{LossScope, ReasoningField};
 use relay_protocol::{
     AssistantContent, Error, Message, ProviderError, ProviderErrorCategory as Category, Request,
-    RetryAfter, StreamEvent,
+    RetryAdvice, RetryAfter, StreamEvent,
 };
 use serde_json::{Value, json};
 
@@ -127,12 +127,7 @@ fn recorded_errors_preserve_diagnostics_even_with_non_json_content_types() {
                 }),
                 "{name}"
             );
-            assert_eq!(
-                error.retry_after,
-                headers
-                    .get("retry-after")
-                    .map(|_| RetryAfter::Seconds { seconds: 7 })
-            );
+            assert_eq!(error.retry, RetryAdvice::DoNotRetry, "{name}");
         }
     }
 }
@@ -146,6 +141,14 @@ fn openai_and_compatible_codes_win_over_types_and_unknown_types_use_status() {
         )),
     ];
     for adapter in adapters {
+        let error = adapter
+            .check_response(
+                429,
+                &Headers(vec![("retry-after".into(), "7".into())]),
+                br#"{"error":{"code":"insufficient_quota","type":"rate_limit_error"}}"#,
+            )
+            .expect_err("quota failure");
+        assert_eq!(error.retry, RetryAdvice::DoNotRetry);
         for (code, category) in [
             ("invalid_api_key", Category::Authentication),
             ("model_not_found", Category::ModelNotFound),
@@ -227,11 +230,15 @@ fn anthropic_types_spend_limit_override_and_body_request_id_are_preserved() {
     let error = adapter
         .check_response(
             429,
-            &Headers(vec![("request-id".into(), "header-id".into())]),
+            &Headers(vec![
+                ("request-id".into(), "header-id".into()),
+                ("retry-after".into(), "10".into()),
+            ]),
             body,
         )
         .expect_err("spend limit");
     assert_eq!(error.category, Category::InsufficientQuota);
+    assert_eq!(error.retry, RetryAdvice::DoNotRetry);
     assert_eq!(error.code.as_deref(), Some("enforced_spend_limit_reached"));
     assert_eq!(error.request_id.as_deref(), Some("header-id"));
 }
@@ -239,19 +246,32 @@ fn anthropic_types_spend_limit_override_and_body_request_id_are_preserved() {
 #[test]
 fn missing_or_undecodable_error_bodies_use_status_and_keep_retry_headers() {
     for adapter in adapters() {
-        for (status, expected) in [
-            (401, Category::Authentication),
-            (403, Category::PermissionDenied),
-            (429, Category::RateLimited),
-            (500, Category::ServerError),
-            (599, Category::ServerError),
-            (418, Category::Unknown),
+        for (status, expected, retry) in [
+            (401, Category::Authentication, RetryAdvice::DoNotRetry),
+            (403, Category::PermissionDenied, RetryAdvice::DoNotRetry),
+            (
+                429,
+                Category::RateLimited,
+                RetryAdvice::Retry { after: None },
+            ),
+            (
+                500,
+                Category::ServerError,
+                RetryAdvice::Retry { after: None },
+            ),
+            (
+                599,
+                Category::ServerError,
+                RetryAdvice::Retry { after: None },
+            ),
+            (418, Category::Unknown, RetryAdvice::DoNotRetry),
         ] {
             for body in [b"".as_slice(), b"<html>overloaded</html>"] {
                 let error = adapter
                     .check_response(status, &Headers::default(), body)
                     .expect_err("HTTP failure");
                 assert_eq!(error.category, expected);
+                assert_eq!(error.retry, retry, "HTTP {status}");
                 assert_eq!(error.http_status, Some(status));
                 assert_eq!(error.code, None);
             }
@@ -290,8 +310,10 @@ fn missing_or_undecodable_error_bodies_use_status_and_keep_retry_headers() {
                 adapter
                     .check_response(429, &headers, b"")
                     .expect_err("failure")
-                    .retry_after,
-                Some(expected)
+                    .retry,
+                RetryAdvice::Retry {
+                    after: Some(expected)
+                }
             );
         }
     }
@@ -516,8 +538,12 @@ fn provider_stream_failures_follow_prior_events_and_never_reach_bridges() {
         error: Value,
         event: Option<&'static str>,
         category: Category,
+        retry: RetryAdvice,
         code: Option<&'static str>,
     }
+    let retry_after_four_seconds = RetryAdvice::Retry {
+        after: Some(RetryAfter::Seconds { seconds: 4 }),
+    };
     let cases = [
         StreamFailureCase {
             adapter: Box::new(AnthropicAdapter::new("key")),
@@ -525,6 +551,7 @@ fn provider_stream_failures_follow_prior_events_and_never_reach_bridges() {
             error: json!({"type":"error","error":{"type":"overloaded_error","message":"busy"}}),
             event: Some("error"),
             category: Category::Overloaded,
+            retry: retry_after_four_seconds.clone(),
             code: Some("overloaded_error"),
         },
         StreamFailureCase {
@@ -533,6 +560,7 @@ fn provider_stream_failures_follow_prior_events_and_never_reach_bridges() {
             error: json!({"type":"error","code":"rate_limit_exceeded","message":"busy","param":null}),
             event: Some("error"),
             category: Category::RateLimited,
+            retry: retry_after_four_seconds.clone(),
             code: Some("rate_limit_exceeded"),
         },
         StreamFailureCase {
@@ -541,6 +569,7 @@ fn provider_stream_failures_follow_prior_events_and_never_reach_bridges() {
             error: json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"busy"}}}),
             event: Some("response.failed"),
             category: Category::ServerError,
+            retry: retry_after_four_seconds,
             code: Some("server_error"),
         },
         StreamFailureCase {
@@ -551,6 +580,7 @@ fn provider_stream_failures_follow_prior_events_and_never_reach_bridges() {
             error: json!({"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"too big"}}),
             event: None,
             category: Category::ContextLengthExceeded,
+            retry: RetryAdvice::DoNotRetry,
             code: Some("context_length_exceeded"),
         },
         StreamFailureCase {
@@ -561,6 +591,7 @@ fn provider_stream_failures_follow_prior_events_and_never_reach_bridges() {
             error: json!({"error":{"type":"api_error","code":null,"message":"Unauthorized"}}),
             event: None,
             category: Category::Unknown,
+            retry: RetryAdvice::DoNotRetry,
             code: None,
         },
     ];
@@ -570,6 +601,7 @@ fn provider_stream_failures_follow_prior_events_and_never_reach_bridges() {
         error,
         event,
         category,
+        retry,
         code,
     } in cases
     {
@@ -618,7 +650,7 @@ fn provider_stream_failures_follow_prior_events_and_never_reach_bridges() {
                 code: code.map(str::to_owned),
                 http_status: None,
                 request_id: Some("upstream".into()),
-                retry_after: Some(RetryAfter::Seconds { seconds: 4 }),
+                retry,
                 message: error["error"]["message"]
                     .as_str()
                     .or_else(|| error["response"]["error"]["message"].as_str())

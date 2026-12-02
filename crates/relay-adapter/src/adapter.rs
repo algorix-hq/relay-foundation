@@ -3,7 +3,7 @@ use std::fmt;
 use relay_bridge::Frame;
 use relay_protocol::{
     ConfigurationError, ConversionLoss, DecodeError, Error, ProviderError, ProviderErrorCategory,
-    Request, Response, UnsupportedOperation,
+    Request, Response, RetryAdvice, UnsupportedOperation,
 };
 use serde_json::Value;
 
@@ -218,7 +218,7 @@ fn unknown_http_error(status: u16) -> ProviderError {
         code: None,
         http_status: Some(status),
         request_id: None,
-        retry_after: None,
+        retry: RetryAdvice::DoNotRetry,
     }
 }
 

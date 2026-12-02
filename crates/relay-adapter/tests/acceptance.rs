@@ -13,7 +13,7 @@ use relay_bridge::{
 };
 use relay_protocol::{
     ConversionError, ConversionErrorKind, DecodeError, Error, ProviderError, ProviderErrorCategory,
-    Request, Response, StreamEvent,
+    Request, Response, RetryAdvice, StreamEvent,
 };
 use serde_json::{Value, json};
 
@@ -128,7 +128,7 @@ fn status_classify(
         code: None,
         http_status,
         request_id: None,
-        retry_after: None,
+        retry: RetryAdvice::DoNotRetry,
     }
 }
 

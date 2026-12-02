@@ -14,7 +14,7 @@ use relay_bridge::{
 use relay_protocol::{
     AssistantContent, ConfigurationError, ConversionError, ConversionErrorKind, ConversionLoss,
     DecodeError, Error, IncompleteStream, Message, ProviderError, ProviderErrorCategory, Request,
-    Response, StopReason, StreamEvent, Timestamp, Version,
+    Response, RetryAdvice, StopReason, StreamEvent, Timestamp, Version,
 };
 use serde_json::{Value, json};
 
@@ -390,7 +390,7 @@ fn provider_failure() -> ProviderError {
         code: Some("busy".into()),
         http_status: None,
         request_id: None,
-        retry_after: None,
+        retry: RetryAdvice::Retry { after: None },
     }
 }
 
@@ -516,8 +516,8 @@ fn confirmed_http_failure_never_becomes_a_decode_failure() {
         assert_eq!(error.category, ProviderErrorCategory::Unknown);
         assert_eq!(error.http_status, Some(502));
         assert_eq!(
-            (error.code, error.request_id, error.retry_after),
-            (None, None, None)
+            (error.code, error.request_id, error.retry),
+            (None, None, RetryAdvice::DoNotRetry)
         );
     }
 }
