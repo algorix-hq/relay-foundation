@@ -17,6 +17,11 @@
 //! Only `[DONE]` establishes a normal stream finish, even after a finish reason.
 //! The prescribed stop-reason mappings coarsen termination categories rather than
 //! omit content; they do not require a loss scope or produce omission reports.
+//! Reasoning text streams as it arrives. With Reasoning loss allowed, a later
+//! opaque value, summary or provider identity of an item that already carried
+//! text is reported at `ItemEnd` as `<item path>/opaque`, `/summary` or
+//! `/provider_id`, and the text is kept; an item that ends without text is
+//! omitted whole.
 //! Legacy calls without a tool-call ID are preserved as unknown output; ingress
 //! rejects them rather than inventing IDs. Inline documents require a media-typed
 //! base64 data URL because the neutral source must retain its media type.

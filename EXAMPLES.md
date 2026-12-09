@@ -584,6 +584,8 @@ assert_eq!(encoded.body["messages"][0]["reasoning_content"], "6 times 7 is 42.")
 
 Only reasoning text is representable: summaries, opaque values, provider identity, and merging multiple reasoning item boundaries into one string are not supported. Encoding unrepresentable reasoning fails unless the consumer explicitly allows `LossScope::Reasoning` and handles the reported losses.
 
+Streams release reasoning text as it arrives. With `LossScope::Reasoning` allowed, a later opaque value, summary or provider identity of an item that already streamed text is reported at `ItemEnd` as `<item path>/opaque`, `/summary` or `/provider_id`; the text is kept.
+
 **Breaking behavior:** known reasoning fields carrying data are now rejected when disabled or unselected, rather than silently discarded during decoding. Select the field each endpoint actually uses; there is no autodetection, model lookup, or provider configuration. `reasoning_effort` is independent of this option. There is no `<think>` extraction or `reasoning_details` support.
 
 The consumer decides whether to include reasoning in replay/history; enabling the field does not add history automatically. Configure the client bridge and the adapter's provider bridge separately when their wire fields differ.

@@ -32,10 +32,11 @@
 //! and uses its final usage. Counters are never invented; a stop without usage
 //! is unrepresentable even when provisional usage was received.
 //! Reasoning streams as soon as its kind is known: text starts thinking and an
-//! opaque-only item starts redacted thinking. When reasoning loss is allowed,
-//! unsigned items are buffered until `ItemEnd` and then released or dropped
-//! atomically. Without that permission, an unsigned item errors at `ItemEnd`;
-//! frames already emitted remain emitted.
+//! opaque-only item starts redacted thinking. Each fragment is released by the
+//! push that carries it. An unsigned item is only known at `ItemEnd`: with
+//! reasoning loss allowed it is closed there and its loss reported at the item
+//! path; without that permission it errors there. Frames already emitted remain
+//! emitted.
 //!
 //! Plain text documents use base64 `text/plain` in the neutral media source;
 //! Messages' text source is restored on encoding. JSON schemas have no name

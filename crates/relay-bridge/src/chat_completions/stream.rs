@@ -308,7 +308,10 @@ struct EncodedItem {
 enum EncodedKind {
     Text,
     Tool(u32),
-    Reasoning { has_text: bool },
+    Reasoning {
+        has_text: bool,
+        lost: Option<&'static str>,
+    },
     Omitted(LossScope),
 }
 
@@ -429,9 +432,27 @@ impl Encoder {
                             if item.ended {
                                 return Err(invalid(&path, "metadata requires an open item"));
                             }
-                            omit(&self.options, losses, LossScope::Reasoning, &path)?;
-                            if let Some(item) = self.items.get_mut(index) {
-                                item.kind = EncodedKind::Omitted(LossScope::Reasoning);
+                            let streamed =
+                                matches!(item.kind, EncodedKind::Reasoning { has_text: true, .. });
+                            if streamed {
+                                if !self.options.allow_loss.contains(&LossScope::Reasoning) {
+                                    return Err(unrepresentable(
+                                        &path,
+                                        "no Chat Completions representation",
+                                    ));
+                                }
+                                if let Some(EncodedItem {
+                                    kind: EncodedKind::Reasoning { lost, .. },
+                                    ..
+                                }) = self.items.get_mut(index)
+                                {
+                                    lost.get_or_insert("provider_id");
+                                }
+                            } else {
+                                omit(&self.options, losses, LossScope::Reasoning, &path)?;
+                                if let Some(item) = self.items.get_mut(index) {
+                                    item.kind = EncodedKind::Omitted(LossScope::Reasoning);
+                                }
                             }
                         }
                     }
@@ -483,7 +504,10 @@ impl Encoder {
                             && !multiple
                         {
                             self.delta(json!({field:""}), out)?;
-                            EncodedKind::Reasoning { has_text: false }
+                            EncodedKind::Reasoning {
+                                has_text: false,
+                                lost: None,
+                            }
                         } else {
                             omit(&self.options, losses, LossScope::Reasoning, &path)?;
                             EncodedKind::Omitted(LossScope::Reasoning)
@@ -511,13 +535,39 @@ impl Encoder {
                     (EncodedKind::Tool(index), StreamDelta::ToolCallArguments { text }) => {
                         Some(json!({"tool_calls":[{"index":index,"function":{"arguments":text}}]}))
                     }
-                    (EncodedKind::Reasoning { has_text }, StreamDelta::ReasoningText { text }) => {
+                    (
+                        EncodedKind::Reasoning { has_text, .. },
+                        StreamDelta::ReasoningText { text },
+                    ) => {
                         *has_text = true;
                         let field = self
                             .reasoning_field
                             .name()
                             .ok_or_else(|| invalid(&path, "reasoning field is disabled"))?;
                         Some(json!({field:text}))
+                    }
+                    (EncodedKind::Reasoning { has_text, lost }, part)
+                        if *has_text
+                            && matches!(
+                                part,
+                                StreamDelta::ReasoningSummary { .. }
+                                    | StreamDelta::ReasoningOpaque { .. }
+                            ) =>
+                    {
+                        if !self.options.allow_loss.contains(&LossScope::Reasoning) {
+                            return Err(unrepresentable(
+                                &path,
+                                "no Chat Completions representation",
+                            ));
+                        }
+                        lost.get_or_insert(
+                            if matches!(part, StreamDelta::ReasoningOpaque { .. }) {
+                                "opaque"
+                            } else {
+                                "summary"
+                            },
+                        );
+                        None
                     }
                     (
                         kind @ EncodedKind::Reasoning { .. },
@@ -550,9 +600,22 @@ impl Encoder {
                     .get_mut(index)
                     .filter(|item| !item.ended)
                     .ok_or_else(|| invalid(&path, "ItemEnd requires an open item"))?;
-                if matches!(item.kind, EncodedKind::Reasoning { has_text: false }) {
-                    omit(&self.options, losses, LossScope::Reasoning, &path)?;
-                    item.kind = EncodedKind::Omitted(LossScope::Reasoning);
+                match item.kind {
+                    EncodedKind::Reasoning {
+                        has_text: false, ..
+                    } => {
+                        omit(&self.options, losses, LossScope::Reasoning, &path)?;
+                        item.kind = EncodedKind::Omitted(LossScope::Reasoning);
+                    }
+                    EncodedKind::Reasoning {
+                        lost: Some(part), ..
+                    } => omit(
+                        &self.options,
+                        losses,
+                        LossScope::Reasoning,
+                        &format!("{path}/{part}"),
+                    )?,
+                    _ => {}
                 }
                 item.ended = true;
             }
@@ -612,9 +675,10 @@ impl StreamEncoder for Encoder {
                 let item = self.items.get(&index).ok_or_else(|| {
                     invalid(&format!("/items/{index}"), "reasoning state missing")
                 })?;
-                if let EncodedKind::Reasoning { has_text } = item.kind
+                if let EncodedKind::Reasoning {
+                    has_text: false, ..
+                } = item.kind
                     && !item.ended
-                    && (!has_text || self.options.allow_loss.contains(&LossScope::Reasoning))
                 {
                     break;
                 }
