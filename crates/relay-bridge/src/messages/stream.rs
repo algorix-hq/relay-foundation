@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use relay_protocol::{
-    AssistantContent, IncompleteStream, MetadataScope, StopReason, StreamDelta, StreamEvent,
-    StreamItem, Timestamp, Usage,
+    IncompleteStream, MetadataScope, StopReason, StreamDelta, StreamEvent, StreamItem, Timestamp,
+    Usage,
 };
 use serde_json::{Value, json};
 
 use crate::{Frame, StreamDecoder, StreamEncoder};
 
-use super::{content::encode_assistant, response::*, *};
+use super::{response::*, *};
 
 pub(super) struct Decoder {
     context: DecodeContext,
@@ -348,10 +348,6 @@ enum PendingFrame {
         index: Option<u32>,
         value: Value,
     },
-    Reasoning {
-        index: u32,
-        content: Option<Value>,
-    },
     BlockStart {
         index: u32,
         content: Option<Value>,
@@ -368,7 +364,6 @@ enum EncodedKind {
     Reasoning {
         text: Option<String>,
         opaque: Option<String>,
-        buffered: bool,
     },
     Dropped,
 }
@@ -541,7 +536,6 @@ impl Encoder {
                             EncodedKind::Reasoning {
                                 text: None,
                                 opaque: None,
-                                buffered: self.options.allow_loss.contains(&LossScope::Reasoning),
                             },
                             None,
                         )
@@ -557,12 +551,7 @@ impl Encoder {
                         (EncodedKind::Dropped, None)
                     }
                 };
-                if matches!(kind, EncodedKind::Reasoning { buffered: true, .. }) {
-                    self.pending.push_back(PendingFrame::Reasoning {
-                        index: *index,
-                        content: None,
-                    });
-                } else if !matches!(kind, EncodedKind::Dropped) {
+                if !matches!(kind, EncodedKind::Dropped) {
                     self.pending.push_back(PendingFrame::BlockStart {
                         index: *index,
                         content: block,
@@ -592,11 +581,7 @@ impl Encoder {
                         Some(json!({"type":"input_json_delta", "partial_json":text}))
                     }
                     (
-                        EncodedKind::Reasoning {
-                            text,
-                            opaque,
-                            buffered,
-                        },
+                        EncodedKind::Reasoning { text, opaque },
                         StreamDelta::ReasoningText { text: fragment },
                     ) => {
                         if text.is_none() && opaque.is_some() {
@@ -607,31 +592,21 @@ impl Encoder {
                         }
                         let first = text.is_none();
                         text.get_or_insert_default().push_str(fragment);
-                        if *buffered {
-                            None
-                        } else {
-                            if first {
-                                self.set_block_start(
-                                    *index,
-                                    json!({"type":"thinking", "thinking":"", "signature":""}),
-                                )?;
-                            }
-                            (!fragment.is_empty())
-                                .then(|| json!({"type":"thinking_delta", "thinking":fragment}))
+                        if first {
+                            self.set_block_start(
+                                *index,
+                                json!({"type":"thinking", "thinking":"", "signature":""}),
+                            )?;
                         }
+                        (!fragment.is_empty())
+                            .then(|| json!({"type":"thinking_delta", "thinking":fragment}))
                     }
                     (
-                        EncodedKind::Reasoning {
-                            text,
-                            opaque,
-                            buffered,
-                        },
+                        EncodedKind::Reasoning { text, opaque },
                         StreamDelta::ReasoningOpaque { value },
                     ) => {
                         let previous = opaque.replace(value.clone());
-                        if *buffered {
-                            None
-                        } else if text.is_some() {
+                        if text.is_some() {
                             let suffix = value
                                 .strip_prefix(previous.as_deref().unwrap_or(""))
                                 .ok_or_else(|| {
@@ -723,37 +698,29 @@ impl Encoder {
                         }
                     }
                     EncodedKind::Reasoning {
-                        text,
-                        opaque,
-                        buffered: true,
+                        text: None,
+                        opaque: None,
                     } => {
-                        let part = AssistantContent::Reasoning {
-                            id: format!("item:{index}"),
-                            provider_id: None,
-                            text: text.clone(),
-                            summary: Vec::new(),
-                            opaque: opaque.clone(),
-                        };
-                        let value = encode_assistant(&part, &path, true, &self.options, losses)?;
-                        let position = self.pending.iter().position(|pending| matches!(pending, PendingFrame::Reasoning { index: pending_index, .. } if pending_index == index)).ok_or_else(|| invalid(&path, "missing buffered reasoning start"))?;
-                        if let Some(value) = value {
-                            if let Some(PendingFrame::Reasoning { content, .. }) =
-                                self.pending.get_mut(position)
-                            {
-                                *content = Some(value);
-                            }
-                        } else {
-                            self.pending.remove(position);
-                        }
+                        allow_loss(
+                            &self.options,
+                            losses,
+                            LossScope::Reasoning,
+                            &path,
+                            "Messages reasoning requires a signature or redacted data",
+                        )?;
+                        self.pending.retain(|pending| {
+                            !matches!(pending, PendingFrame::BlockStart { index: pending_index, .. } if pending_index == index)
+                        });
                         self.blocks.remove(index);
                         return Ok(());
                     }
-                    EncodedKind::Reasoning { opaque: None, .. } => {
-                        return Err(unrepresentable(
-                            &path,
-                            "Messages reasoning requires a signature or redacted data",
-                        ));
-                    }
+                    EncodedKind::Reasoning { opaque: None, .. } => allow_loss(
+                        &self.options,
+                        losses,
+                        LossScope::Reasoning,
+                        &path,
+                        "Messages reasoning requires a signature or redacted data",
+                    )?,
                     _ => {}
                 }
                 self.pending.push_back(PendingFrame::Data {
@@ -855,42 +822,6 @@ impl Encoder {
                         out,
                         json!({"type":"message_start", "message":message(&id, &model, usage)}),
                     );
-                }
-                PendingFrame::Reasoning {
-                    index,
-                    content: None,
-                } => {
-                    self.pending.push_front(PendingFrame::Reasoning {
-                        index,
-                        content: None,
-                    });
-                    break;
-                }
-                PendingFrame::Reasoning {
-                    index,
-                    content: Some(value),
-                } => {
-                    let index = self.allocate_index(index)?;
-                    if value["type"] == "redacted_thinking" {
-                        frame(
-                            out,
-                            json!({"type":"content_block_start", "index":index, "content_block":value}),
-                        );
-                    } else {
-                        frame(
-                            out,
-                            json!({"type":"content_block_start", "index":index, "content_block":{"type":"thinking", "thinking":"", "signature":""}}),
-                        );
-                        frame(
-                            out,
-                            json!({"type":"content_block_delta", "index":index, "delta":{"type":"thinking_delta", "thinking":value["thinking"]}}),
-                        );
-                        frame(
-                            out,
-                            json!({"type":"content_block_delta", "index":index, "delta":{"type":"signature_delta", "signature":value["signature"]}}),
-                        );
-                    }
-                    frame(out, json!({"type":"content_block_stop", "index":index}));
                 }
                 PendingFrame::Data { index, mut value } => {
                     if let Some(index) = index {
