@@ -585,6 +585,8 @@ assert_eq!(encoded.body["messages"][0]["reasoning_content"], "6 times 7 is 42.")
 
 With plain reasoning alone, only one text item is representable. Encoding unrepresentable reasoning fails unless the consumer explicitly allows `LossScope::Reasoning` and handles the reported losses. With that permission, an item whose only unrepresentable part is its opaque value keeps its text and loses the opaque value alone, reported at `<item path>/opaque`; every other case omits the whole item.
 
+Streams release plain reasoning text as it arrives. With `LossScope::Reasoning` allowed, a later opaque value, summary or provider identity of an item that already streamed text is reported at `ItemEnd` as `<item path>/opaque`, `/summary` or `/provider_id`; the text is kept. Structured `reasoning_details` items are still emitted whole at `ItemEnd`.
+
 Enable structured reasoning on endpoints that support it:
 
 ```rust

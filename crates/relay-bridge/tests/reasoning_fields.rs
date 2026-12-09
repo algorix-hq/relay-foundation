@@ -819,23 +819,36 @@ fn stream_encoder_preserves_reasoning_presence_text_and_token_usage() {
 }
 
 #[test]
-fn later_unsupported_stream_data_never_leaks_partial_reasoning() {
+fn later_unsupported_stream_data_errors_or_is_lost_after_the_streamed_text() {
     for (field, key, _) in fields() {
         let bridge = ChatCompletionsBridge::new().with_reasoning_field(field);
-        for unsupported in [
-            StreamEvent::Delta {
-                index: 0,
-                delta: StreamDelta::ReasoningSummary {
-                    summary_index: 0,
-                    text: "".into(),
+        for (unsupported, lost) in [
+            (
+                StreamEvent::Delta {
+                    index: 0,
+                    delta: StreamDelta::ReasoningSummary {
+                        summary_index: 0,
+                        text: "".into(),
+                    },
                 },
-            },
-            StreamEvent::Metadata(MetadataScope::Item {
-                index: 0,
-                provider_id: Some("provider-item".into()),
-                call_id: None,
-                name: None,
-            }),
+                "/items/0/summary",
+            ),
+            (
+                StreamEvent::Delta {
+                    index: 0,
+                    delta: StreamDelta::ReasoningOpaque { value: "".into() },
+                },
+                "/items/0/opaque",
+            ),
+            (
+                StreamEvent::Metadata(MetadataScope::Item {
+                    index: 0,
+                    provider_id: Some("provider-item".into()),
+                    call_id: None,
+                    name: None,
+                }),
+                "/items/0/provider_id",
+            ),
         ] {
             for allow_loss in [false, true] {
                 let options = ConversionOptions {
@@ -848,27 +861,16 @@ fn later_unsupported_stream_data_never_leaks_partial_reasoning() {
                 let mut encoder = bridge.stream_encoder(&request(json!([])), &options);
                 let mut frames = Vec::new();
                 let mut losses = Vec::new();
-                for event in [
-                    start(),
-                    reasoning_start(0),
-                    reasoning_text(0, "must not leak"),
-                ] {
+                for event in [start(), reasoning_start(0), reasoning_text(0, "streamed")] {
                     encoder
                         .push(&event, &mut frames, &mut losses)
                         .expect("representable prefix");
-                }
-                if allow_loss {
-                    assert!(
-                        chunks(&frames)
-                            .iter()
-                            .all(|value| value["choices"][0]["delta"].get(key).is_none())
-                    );
                 }
                 let result = encoder.push(&unsupported, &mut frames, &mut losses);
                 if allow_loss {
                     result.expect("permitted whole-item loss");
                     for event in [
-                        reasoning_text(0, "also omitted"),
+                        reasoning_text(0, " too"),
                         StreamEvent::ItemEnd { index: 0 },
                         StreamEvent::ItemStart {
                             index: 1,
@@ -893,21 +895,20 @@ fn later_unsupported_stream_data_never_leaks_partial_reasoning() {
                         .finish(&mut frames, &mut losses)
                         .expect("complete stream");
                     assert_eq!(losses.len(), 1);
-                    assert_eq!(losses[0].path, "/items/0");
+                    assert_eq!(losses[0].path, lost);
+                    let values = chunks(&frames);
                     assert!(
-                        chunks(&frames)
+                        values
                             .iter()
                             .any(|value| value["choices"][0]["delta"]["content"] == "answer")
                     );
+                    let reasoning: String = values
+                        .iter()
+                        .filter_map(|value| value["choices"][0]["delta"][key].as_str())
+                        .collect();
+                    assert_eq!(reasoning, "streamed too");
                 } else {
                     assert_unrepresentable(result.expect_err("strict unsupported stream item"));
-                }
-                if allow_loss {
-                    assert!(
-                        chunks(&frames)
-                            .iter()
-                            .all(|value| value["choices"][0]["delta"].get(key).is_none())
-                    );
                 }
             }
         }
