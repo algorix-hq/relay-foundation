@@ -24,6 +24,9 @@
 //! base64 data URL because the neutral source must retain its media type.
 //! Without `reasoning_details`, allowed reasoning loss drops only the opaque value
 //! if the rest of the item is representable, and drops the whole item otherwise.
+//! The opt-in `reasoning_opaque` carrier holds one opaque reasoning value per assistant
+//! message, beside or without the plain reasoning text, in responses, stream deltas and
+//! request history; it cannot be combined with `reasoning_details`.
 
 mod reasoning;
 mod request;
@@ -91,6 +94,13 @@ impl ChatCompletionsBridge {
     /// independently of the plain reasoning display field. Disabled by default.
     pub fn with_reasoning_details(mut self, enabled: bool) -> Self {
         self.reasoning.details = enabled;
+        self
+    }
+
+    /// Enables the `reasoning_opaque` message field, which carries one opaque reasoning
+    /// value with or without plain reasoning text. Disabled by default.
+    pub fn with_reasoning_opaque(mut self, enabled: bool) -> Self {
+        self.reasoning.opaque = enabled;
         self
     }
 }

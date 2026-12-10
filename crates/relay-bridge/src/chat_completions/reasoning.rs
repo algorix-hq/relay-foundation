@@ -9,7 +9,10 @@ const DISABLED_REASONING: &str = "reasoning field is not enabled or has no proto
 pub(super) struct ReasoningConfig {
     pub(super) field: ReasoningField,
     pub(super) details: bool,
+    pub(super) opaque: bool,
 }
+
+pub(super) const OPAQUE_FIELD: &str = "reasoning_opaque";
 
 pub(super) enum WireReasoning<'a> {
     Plain(Option<&'a str>),
@@ -45,6 +48,58 @@ fn plain_alias_fragments<'a>(
 }
 
 impl ReasoningConfig {
+    /// Decodes plain or structured reasoning and the opaque carrier into content items.
+    pub(super) fn decode_content(
+        self,
+        value: &Value,
+        path: &str,
+        id: &str,
+    ) -> Result<Vec<AssistantContent>, BridgeError> {
+        let wire = self.decode(value, path, false)?;
+        let opaque = self.decode_opaque(value, path)?;
+        if opaque.is_some() && matches!(wire, WireReasoning::Details(_)) {
+            return Err(invalid(
+                &format!("{path}/{OPAQUE_FIELD}"),
+                "reasoning opaque carrier cannot accompany reasoning details",
+            ));
+        }
+        let mut content = wire.into_content(id);
+        if let Some(opaque) = opaque {
+            match content.first_mut() {
+                Some(AssistantContent::Reasoning { opaque: slot, .. }) => {
+                    *slot = Some(opaque.into());
+                }
+                _ => content.push(AssistantContent::Reasoning {
+                    id: format!("{id}:0"),
+                    provider_id: None,
+                    text: None,
+                    summary: Vec::new(),
+                    opaque: Some(opaque.into()),
+                }),
+            }
+        }
+        Ok(content)
+    }
+
+    pub(super) fn decode_opaque<'a>(
+        self,
+        value: &'a Value,
+        path: &str,
+    ) -> Result<Option<&'a str>, BridgeError> {
+        let Some(carrier) = value.get(OPAQUE_FIELD).filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        if !self.opaque {
+            return Ok(None);
+        }
+        let path = format!("{path}/{OPAQUE_FIELD}");
+        carrier
+            .as_str()
+            .filter(|carrier| !carrier.is_empty())
+            .map(Some)
+            .ok_or_else(|| invalid(&path, "expected a nonempty reasoning opaque string"))
+    }
+
     pub(super) fn decode<'a>(
         self,
         value: &'a Value,
