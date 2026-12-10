@@ -23,6 +23,7 @@ pub(super) struct Decoder {
     next_index: u32,
     text: Option<u32>,
     reasoning: Option<u32>,
+    reasoning_opaque_seen: bool,
     reasoning_details: DecodedDetails,
     refusal: Option<u32>,
     tools: BTreeMap<u32, DecodedTool>,
@@ -74,6 +75,7 @@ impl Decoder {
             next_index: 0,
             text: None,
             reasoning: None,
+            reasoning_opaque_seen: false,
             reasoning_details: DecodedDetails::default(),
             refusal: None,
             tools: BTreeMap::new(),
@@ -84,6 +86,10 @@ impl Decoder {
     }
 
     fn reasoning(&mut self, delta: &Value, out: &mut Vec<StreamEvent>) -> Result<(), BridgeError> {
+        let opaque = self
+            .reasoning_config
+            .decode_opaque(delta, "/choices/0/delta")
+            .map_err(as_decode_error)?;
         match self
             .reasoning_config
             .decode(delta, "/choices/0/delta", true)
@@ -120,6 +126,42 @@ impl Decoder {
                 self.reasoning_details(details, out)?;
             }
         }
+        if let Some(opaque) = opaque {
+            self.reasoning_opaque(opaque, out)?;
+        }
+        Ok(())
+    }
+
+    fn reasoning_opaque(
+        &mut self,
+        opaque: &str,
+        out: &mut Vec<StreamEvent>,
+    ) -> Result<(), BridgeError> {
+        let path = format!("/choices/0/delta/{}", super::reasoning::OPAQUE_FIELD);
+        if !self.reasoning_details.entries.is_empty() {
+            return Err(decode_error(
+                &path,
+                "reasoning opaque carrier cannot accompany reasoning details",
+            ));
+        }
+        if self.reasoning_opaque_seen {
+            return Err(decode_error(&path, "reasoning opaque carrier repeated"));
+        }
+        let index = match self.reasoning {
+            Some(index) => index,
+            None => {
+                let index = self.start_item(StreamItem::Reasoning, out)?;
+                self.reasoning = Some(index);
+                index
+            }
+        };
+        self.reasoning_opaque_seen = true;
+        out.push(StreamEvent::Delta {
+            index,
+            delta: StreamDelta::ReasoningOpaque {
+                value: opaque.into(),
+            },
+        });
         Ok(())
     }
 

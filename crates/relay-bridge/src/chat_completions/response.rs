@@ -161,9 +161,8 @@ pub(super) fn decode(
         ));
     }
     let mut content = reasoning_config
-        .decode(message, "/choices/0/message", false)
-        .map_err(as_decode_error)?
-        .into_content(&id);
+        .decode_content(message, "/choices/0/message", &id)
+        .map_err(as_decode_error)?;
     match &message["content"] {
         Value::Null => {}
         Value::String(text) => content.push(AssistantContent::Text {
@@ -242,6 +241,7 @@ pub(super) struct EncodedContent<'a> {
     text: Option<String>,
     calls: Vec<Value>,
     reasoning: Option<(&'static str, String)>,
+    opaque: Option<&'a str>,
     details: Vec<DetailValue<'a>>,
 }
 
@@ -250,6 +250,9 @@ impl EncodedContent<'_> {
         let mut message = json!({"role":"assistant","content":self.text});
         if let Some((name, text)) = self.reasoning {
             message[name] = json!(text);
+        }
+        if let Some(opaque) = self.opaque {
+            message[super::reasoning::OPAQUE_FIELD] = json!(opaque);
         }
         write_details(&mut message, field, self.details, 0);
         if !self.calls.is_empty() {
@@ -269,6 +272,7 @@ pub(super) fn encode_content<'a>(
     let mut text: Option<String> = None;
     let mut calls = Vec::new();
     let mut reasoning = None;
+    let mut carrier = None;
     let mut details = Vec::new();
     for (i, item) in content.iter().enumerate() {
         let path = format!("{path}/{i}");
@@ -316,6 +320,18 @@ pub(super) fn encode_content<'a>(
                     } else {
                         append_details(&mut details, text.as_deref(), summary, opaque.as_deref());
                     }
+                } else if reasoning_config.opaque
+                    && carrier.is_none()
+                    && reasoning.is_none()
+                    && provider_id.is_none()
+                    && summary.is_empty()
+                    && let Some(value) = opaque
+                    && (text.is_none() || reasoning_config.field.name().is_some())
+                {
+                    if let (Some(name), Some(text)) = (reasoning_config.field.name(), text) {
+                        reasoning = Some((name, text.clone()));
+                    }
+                    carrier = Some(value.as_str());
                 } else if let (Some(name), Some(text)) = (reasoning_config.field.name(), text)
                     && reasoning.is_none()
                     && provider_id.is_none()
@@ -343,6 +359,7 @@ pub(super) fn encode_content<'a>(
         text,
         calls,
         reasoning,
+        opaque: carrier,
         details,
     })
 }
