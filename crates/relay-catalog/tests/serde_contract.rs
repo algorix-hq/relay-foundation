@@ -1,5 +1,5 @@
 use relay_catalog::{
-    Lab, Model, Price, Pricing, Provider, ProviderModel, ProviderModelAlias, Reasoning,
+    Decimal, Lab, Model, Price, Pricing, Provider, ProviderModel, ProviderModelAlias, Reasoning,
     ReasoningSpec, Slug, Spec, UpstreamDeclaration, validate,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -418,6 +418,8 @@ fn an_upstream_declaration_sits_beside_the_spec_and_never_in_it() {
             context_window: Some(1_000_000),
             max_output_tokens: Some(64_000),
             input_modalities: Some(vec!["text".into(), "image".into()]),
+            cost_multiplier: None,
+            cost_unit: None,
             note: Some("Kiro chooses the model.".into()),
         })
     );
@@ -445,4 +447,27 @@ fn an_upstream_declaration_sits_beside_the_spec_and_never_in_it() {
         serde_json::to_value(bare).expect("serialize"),
         json!({"provider": "kiro", "upstream_slug": "m", "model": "m"})
     );
+}
+
+#[test]
+fn a_declared_cost_multiplier_is_an_exact_decimal_with_the_upstream_s_unit() {
+    let declared: UpstreamDeclaration = serde_json::from_value(json!({
+        "cost_multiplier": {"amount": 6, "scale": 2}, "cost_unit": "Credit"
+    }))
+    .expect("declaration");
+    assert_eq!(
+        declared.cost_multiplier,
+        Some(Decimal {
+            amount: 6,
+            scale: 2
+        })
+    );
+    assert_eq!(declared.cost_unit.as_deref(), Some("Credit"));
+    assert_eq!(
+        serde_json::to_value(&declared).expect("serialize"),
+        json!({"cost_multiplier": {"amount": 6, "scale": 2}, "cost_unit": "Credit"})
+    );
+    let bare: UpstreamDeclaration =
+        serde_json::from_value(json!({"context_window": 1})).expect("bare");
+    assert_eq!((bare.cost_multiplier, bare.cost_unit), (None, None));
 }

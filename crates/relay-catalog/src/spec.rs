@@ -31,10 +31,24 @@ pub struct UpstreamDeclaration {
     pub max_output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_modalities: Option<Vec<String>>,
+    /// The upstream's own cost factor for the model, relative to its base unit (see `cost_unit`).
+    /// It is neither a price nor a rate per token, and has no currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_multiplier: Option<Decimal>,
+    /// The unit the upstream names for `cost_multiplier`, as it writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_unit: Option<String>,
     /// What a reader should know before relying on the figures, such as that the upstream chooses
     /// the model that answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// An exact decimal, `amount / 10^scale`, written as `Price` writes its amounts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decimal {
+    pub amount: u64,
+    pub scale: u32,
 }
 
 /// Serialized as `false` when unsupported and as an object when supported; `true` is rejected.
