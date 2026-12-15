@@ -19,6 +19,24 @@ pub struct Spec {
     pub default_service_tier: Option<String>,
 }
 
+/// What the upstream's own model listing declares of a model, kept apart from `Spec`, which holds
+/// what the catalog's admins have verified. It is the provider's claim and the relay has not checked
+/// it. The fields mean what the same-named `Spec` fields mean, except that `context_window` is the
+/// declared maximum input. A missing field means the upstream declared nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamDeclaration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<Vec<String>>,
+    /// What a reader should know before relying on the figures, such as that the upstream chooses
+    /// the model that answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// Serialized as `false` when unsupported and as an object when supported; `true` is rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reasoning {

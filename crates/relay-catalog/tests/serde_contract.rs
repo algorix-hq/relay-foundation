@@ -1,6 +1,6 @@
 use relay_catalog::{
     Lab, Model, Price, Pricing, Provider, ProviderModel, ProviderModelAlias, Reasoning,
-    ReasoningSpec, Slug, Spec, validate,
+    ReasoningSpec, Slug, Spec, UpstreamDeclaration, validate,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -391,5 +391,58 @@ fn reasoning_ignores_unknown_fields() {
     assert_eq!(
         serde_json::to_value(reasoning).expect("serialize reasoning"),
         json!({"effort": {"levels": ["low"]}, "budget": {"min": 1, "max": 2}})
+    );
+}
+
+#[test]
+fn an_upstream_declaration_sits_beside_the_spec_and_never_in_it() {
+    let row = json!({
+        "provider": "kiro", "upstream_slug": "auto", "model": "auto",
+        "spec": {"tool_call": true},
+        "upstream_declaration": {
+            "context_window": 1000000, "max_output_tokens": 64000,
+            "input_modalities": ["text", "image"], "note": "Kiro chooses the model."
+        }
+    });
+    let provider_model: ProviderModel = serde_json::from_value(row.clone()).expect("row");
+    assert_eq!(
+        provider_model.spec,
+        Some(Spec {
+            tool_call: Some(true),
+            ..Spec::default()
+        })
+    );
+    assert_eq!(
+        provider_model.upstream_declaration,
+        Some(UpstreamDeclaration {
+            context_window: Some(1_000_000),
+            max_output_tokens: Some(64_000),
+            input_modalities: Some(vec!["text".into(), "image".into()]),
+            note: Some("Kiro chooses the model.".into()),
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(provider_model).expect("serialize"),
+        row
+    );
+
+    let alias: ProviderModelAlias = serde_json::from_value(json!({
+        "provider": "kiro", "upstream_slug": "auto", "name": "Auto",
+        "upstream_declaration": {"context_window": 200000, "future": 1}
+    }))
+    .expect("alias with a declaration and an unknown field in it");
+    assert_eq!(
+        alias.upstream_declaration.expect("declared").context_window,
+        Some(200_000)
+    );
+
+    let bare: ProviderModel = serde_json::from_value(json!({
+        "provider": "kiro", "upstream_slug": "m", "model": "m"
+    }))
+    .expect("row without a declaration");
+    assert_eq!(bare.upstream_declaration, None);
+    assert_eq!(
+        serde_json::to_value(bare).expect("serialize"),
+        json!({"provider": "kiro", "upstream_slug": "m", "model": "m"})
     );
 }

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    Pricing, Slug, Spec,
+    Pricing, Slug, Spec, UpstreamDeclaration,
     string::{
         deserialize_non_empty, deserialize_non_empty_strings, deserialize_optional_non_empty,
     },
@@ -56,6 +56,9 @@ pub struct ProviderModel {
     pub model: Slug,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<Spec>,
+    /// What the upstream declares, not verified; see `UpstreamDeclaration`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_declaration: Option<UpstreamDeclaration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<Pricing>,
 }
@@ -77,6 +80,9 @@ pub struct ProviderModelAlias {
     pub models: Option<Vec<Slug>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<Spec>,
+    /// What the upstream declares, not verified; see `UpstreamDeclaration`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_declaration: Option<UpstreamDeclaration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<Pricing>,
 }
