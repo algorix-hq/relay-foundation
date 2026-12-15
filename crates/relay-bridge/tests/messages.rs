@@ -1021,11 +1021,11 @@ fn stream_encoder_reports_losses_when_the_omission_becomes_known() {
             &mut frames,
             &mut losses,
         )
-        .expect("buffered reasoning");
+        .expect("streamed reasoning");
     assert_eq!(losses.len(), 1);
     encoder
         .push(&StreamEvent::ItemEnd { index: 1 }, &mut frames, &mut losses)
-        .expect("unsigned reasoning omitted");
+        .expect("unsigned reasoning loss");
     assert_eq!(losses.len(), 2);
     assert_eq!(losses[1].path, "/items/1");
     assert!(frames.is_empty());
@@ -1063,20 +1063,31 @@ fn stream_encoder_reports_losses_when_the_omission_becomes_known() {
     encoder
         .finish(&mut frames, &mut losses)
         .expect("complete stream");
-    assert_eq!(
-        frames,
-        [
-            "stream-encoded-start.json",
-            "stream/01-text-start.json",
-            "stream/02-text-delta.json",
-            "stream/03-text-stop.json",
-            "stream-encoded-delta.json",
-            "stream/15-stop.json"
-        ]
-        .iter()
-        .map(|name| wire_frame(&fixture(name)))
-        .collect::<Vec<_>>()
+    let mut expected = vec![
+        wire_frame(&fixture("stream-encoded-start.json")),
+        wire_frame(
+            &json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+        ),
+        wire_frame(
+            &json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"unsigned"}}),
+        ),
+        wire_frame(&json!({"type":"content_block_stop","index":0})),
+    ];
+    for name in [
+        "stream/01-text-start.json",
+        "stream/02-text-delta.json",
+        "stream/03-text-stop.json",
+    ] {
+        let mut value = fixture(name);
+        value["index"] = json!(1);
+        expected.push(wire_frame(&value));
+    }
+    expected.extend(
+        ["stream-encoded-delta.json", "stream/15-stop.json"]
+            .iter()
+            .map(|name| wire_frame(&fixture(name))),
     );
+    assert_eq!(frames, expected);
 }
 
 #[test]
@@ -1276,7 +1287,7 @@ fn provisional_usage_does_not_make_a_stop_without_final_usage_encodable() {
 }
 
 #[test]
-fn unsigned_reasoning_errors_after_streaming_or_is_omitted_atomically_when_allowed() {
+fn unsigned_reasoning_streams_then_errors_or_reports_its_loss_at_item_end() {
     let bridge = MessagesBridge::new();
     for allowed in [false, true] {
         let options = ConversionOptions {
@@ -1304,13 +1315,22 @@ fn unsigned_reasoning_errors_after_streaming_or_is_omitted_atomically_when_allow
                 .push(&event, &mut frames, &mut losses)
                 .expect("reasoning text");
         }
-        assert_eq!(frames.len(), if allowed { 1 } else { 3 });
+        assert_eq!(
+            frames.len(),
+            3,
+            "thinking streams before its signature is known"
+        );
         let prior = frames.clone();
         let end = encoder.push(&StreamEvent::ItemEnd { index: 0 }, &mut frames, &mut losses);
         if allowed {
-            end.expect("permitted omission");
+            end.expect("permitted signature loss");
             assert_eq!(losses.len(), 1);
             assert_eq!(losses[0].path, "/items/0");
+            assert_eq!(
+                frames[prior.len()..],
+                [wire_frame(&json!({"type":"content_block_stop","index":0}))]
+            );
+            continue;
         } else {
             assert_conversion(
                 end.expect_err("unsigned thinking"),
@@ -1324,7 +1344,7 @@ fn unsigned_reasoning_errors_after_streaming_or_is_omitted_atomically_when_allow
 }
 
 #[test]
-fn signed_reasoning_with_loss_permission_waits_until_item_end_and_preserves_empty_text() {
+fn signed_reasoning_with_loss_permission_streams_and_preserves_empty_text() {
     let bridge = MessagesBridge::new();
     let mut encoder = bridge.stream_encoder(
         &protocol_input(json!({})),
@@ -1353,8 +1373,7 @@ fn signed_reasoning_with_loss_permission_waits_until_item_end_and_preserves_empt
     ] {
         encoder
             .push(&event, &mut frames, &mut losses)
-            .expect("buffered signed thinking");
-        assert!(frames.len() <= 1);
+            .expect("signed thinking");
     }
     encoder
         .push(&StreamEvent::ItemEnd { index: 0 }, &mut frames, &mut losses)
@@ -1363,15 +1382,16 @@ fn signed_reasoning_with_loss_permission_waits_until_item_end_and_preserves_empt
         .iter()
         .map(|frame| serde_json::from_str(&frame.data).expect("JSON"))
         .collect();
-    assert_eq!(values[1]["content_block"]["type"], "thinking");
+    assert_eq!(
+        values[1]["content_block"],
+        json!({"type":"thinking","thinking":"","signature":""}),
+        "the block start carries the empty text"
+    );
     assert_eq!(
         values[2]["delta"],
-        json!({"type":"thinking_delta","thinking":""})
-    );
-    assert_eq!(
-        values[3]["delta"],
         json!({"type":"signature_delta","signature":"SIG"})
     );
+    assert_eq!(values[3]["type"], "content_block_stop");
     assert!(losses.is_empty());
 }
 
@@ -1562,4 +1582,137 @@ fn encoded_assistant_content_decodes_again_as_request_history() {
         ConversionErrorKind::Unrepresentable,
         "/messages/0/content/0/citations",
     );
+}
+
+fn released(frames: &[Frame]) -> Vec<Value> {
+    frames
+        .iter()
+        .map(|frame| serde_json::from_str(&frame.data).expect("JSON"))
+        .collect()
+}
+
+fn reasoning_loss_allowed() -> ConversionOptions {
+    ConversionOptions {
+        allow_loss: [LossScope::Reasoning].into(),
+    }
+}
+
+#[test]
+fn loss_permitted_reasoning_releases_each_fragment_when_it_is_pushed() {
+    for signed in [true, false] {
+        let mut encoder = MessagesBridge::new()
+            .stream_encoder(&protocol_input(json!({})), &reasoning_loss_allowed());
+        let mut frames = Vec::new();
+        let mut losses = Vec::new();
+        for event in [
+            start(),
+            provisional_usage(13, 2),
+            item_start(0, StreamItem::Reasoning),
+        ] {
+            encoder
+                .push(&event, &mut frames, &mut losses)
+                .expect("reasoning start");
+        }
+        assert_eq!(
+            released(&frames).len(),
+            1,
+            "only message_start before any text"
+        );
+        for (step, text) in ["Let me", " think."].into_iter().enumerate() {
+            let before = frames.len();
+            encoder
+                .push(
+                    &StreamEvent::Delta {
+                        index: 0,
+                        delta: StreamDelta::ReasoningText { text: text.into() },
+                    },
+                    &mut frames,
+                    &mut losses,
+                )
+                .expect("reasoning fragment");
+            let new = released(&frames[before..]);
+            if step == 0 {
+                assert_eq!(
+                    new[0]["content_block"],
+                    json!({"type":"thinking","thinking":"","signature":""})
+                );
+            }
+            assert_eq!(
+                new.last().expect("fragment frame")["delta"],
+                json!({"type":"thinking_delta","thinking":text}),
+                "fragment must be released when pushed"
+            );
+        }
+        if signed {
+            let before = frames.len();
+            encoder
+                .push(
+                    &StreamEvent::Delta {
+                        index: 0,
+                        delta: StreamDelta::ReasoningOpaque {
+                            value: "SIG".into(),
+                        },
+                    },
+                    &mut frames,
+                    &mut losses,
+                )
+                .expect("signature");
+            assert_eq!(
+                released(&frames[before..]),
+                [
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"SIG"}})
+                ]
+            );
+        }
+        let before = frames.len();
+        encoder
+            .push(&StreamEvent::ItemEnd { index: 0 }, &mut frames, &mut losses)
+            .expect("reasoning end");
+        assert_eq!(
+            released(&frames[before..]),
+            [json!({"type":"content_block_stop","index":0})]
+        );
+        if signed {
+            assert!(losses.is_empty());
+        } else {
+            assert_eq!(
+                losses.len(),
+                1,
+                "unsigned loss is reported when the item ends"
+            );
+            assert_eq!(losses[0].path, "/items/0");
+        }
+    }
+}
+
+#[test]
+fn loss_permitted_redacted_reasoning_starts_when_its_opaque_value_arrives() {
+    let mut encoder =
+        MessagesBridge::new().stream_encoder(&protocol_input(json!({})), &reasoning_loss_allowed());
+    let mut frames = Vec::new();
+    let mut losses = Vec::new();
+    for event in [
+        start(),
+        provisional_usage(13, 2),
+        item_start(0, StreamItem::Reasoning),
+        StreamEvent::Delta {
+            index: 0,
+            delta: StreamDelta::ReasoningOpaque {
+                value: "REDACTED".into(),
+            },
+        },
+    ] {
+        encoder
+            .push(&event, &mut frames, &mut losses)
+            .expect("redacted reasoning");
+    }
+    assert_eq!(
+        released(&frames)[1],
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"REDACTED"}})
+    );
+    encoder
+        .push(&StreamEvent::ItemEnd { index: 0 }, &mut frames, &mut losses)
+        .expect("redacted end");
+    assert_eq!(released(&frames).len(), 3);
+    assert!(losses.is_empty());
 }
