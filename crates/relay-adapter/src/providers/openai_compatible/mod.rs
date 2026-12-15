@@ -80,6 +80,12 @@ impl OpenAiCompatibleAdapter {
         self
     }
 
+    /// Enables the `reasoning_opaque` carrier for one opaque reasoning value per message.
+    pub fn reasoning_opaque(mut self, enabled: bool) -> Self {
+        self.set_bridge(self.bridge.as_ref().clone().with_reasoning_opaque(enabled));
+        self
+    }
+
     fn set_bridge(&mut self, bridge: ChatCompletionsBridge) {
         self.bridge = Arc::new(bridge);
         self.inner.conversion.set_bridge(self.bridge.clone());

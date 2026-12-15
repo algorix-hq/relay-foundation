@@ -286,16 +286,19 @@ fn decode_message(
 ) -> Result<Message, BridgeError> {
     let message_id = path;
     let reasoning = if value["role"] == "assistant" {
-        reasoning_config
-            .decode(&value, path, false)?
-            .into_content(path)
+        reasoning_config.decode_content(&value, path, path)?
     } else {
         Vec::new()
     };
     let mut value = object(value, path)?;
     let role: String = required(&mut value, "role", path)?;
     if role == "assistant" {
-        for name in ["reasoning_content", "reasoning", "reasoning_details"] {
+        for name in [
+            "reasoning_content",
+            "reasoning",
+            "reasoning_details",
+            super::reasoning::OPAQUE_FIELD,
+        ] {
             value.remove(name);
         }
     }
